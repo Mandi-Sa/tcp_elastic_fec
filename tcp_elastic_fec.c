@@ -714,13 +714,13 @@ static inline u32 efec_rtt_us(const struct efec *ca,
 	return 50000U;
 }
 
-/* Model 2: Scale-invariant cold start from init_cwnd * MSS / RTT */
+/* Model 2: Scale-invariant cold start from IW10 * MSS / RTT */
 static u64 efec_scale_free_init_bw(const struct efec *ca,
 				   const struct tcp_sock *tp)
 {
 	u32 mss = max_t(u32, tp->mss_cache, 536U);
 	u32 rtt = max_t(u32, efec_rtt_us(ca, tp), 200U);
-	u64 init_bytes = (u64)max_t(u32, tp->snd_cwnd, 10U) * mss;
+	u64 init_bytes = 10ULL * mss;
 
 	return max_t(u64, mul_u64_u32_div(init_bytes, USEC_PER_SEC, rtt),
 		     EFEC_MIN_PACING_RATE);
@@ -1304,8 +1304,8 @@ static void efec_compute_pacing_and_cwnd(struct sock *sk)
 		pacing_gain_pm = 2000U;
 		min_ack_pm = max_t(u32, min_ack_pm, 500U);
 		cwnd_gain = clamp_t(u32,
-				    25U + (eff_loss_pm * 5U) / max_t(u32, 1000U - eff_loss_pm, 250U),
-				    25U, 40U);
+				    15U + (eff_loss_pm * 5U) / max_t(u32, 1000U - eff_loss_pm, 250U),
+				    15U, 25U);
 		base_bw = max(est_bw, efec_scale_free_init_bw(ca, tp));
 		break;
 
