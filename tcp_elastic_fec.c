@@ -460,7 +460,7 @@ static void efec_hint_update(const struct sock *sk, u64 bw_bps,
 }
 
 /* =========================================================================
- * Per-Connection Private State (exact 100 bytes <= 104B ICSK_CA_PRIV_SIZE)
+ * Per-Connection Private State (exact 104 bytes <= 104B ICSK_CA_PRIV_SIZE)
  * ========================================================================= */
 
 struct efec_slot {
@@ -507,8 +507,10 @@ struct efec {
 	u8  sentinel_seq;          /* modulo counter for 1-in-10 un-duplicated sentinel */
 	u8  ce_pct;                /* smoothed ECN-CE ratio (0..100%) */
 	u8  initialized;           /* 1 after efec_init(); guards pre-6.13 uninit release() */
+	u8  clean_sentinels;       /* consecutive un-duplicated sentinels without retrans */
+	u8  _pad[3];
 
-	struct efec_slot slots[EFEC_LOSS_SLOTS]; /* 36 bytes -> total 100 bytes */
+	struct efec_slot slots[EFEC_LOSS_SLOTS]; /* 36 bytes -> total 104 bytes */
 };
 
 static struct tcp_congestion_ops tcp_elastic_fec_ops;
@@ -641,7 +643,7 @@ static u16 efec_effective_loss_pm(const struct efec *ca,
 		u64 inferred_drops;
 
 		if (eff_losses == 0 && dups >= 12ULL &&
-		    (acked >= 40ULL || (tp->delivered >= 40U && tp->total_retrans == 0)))
+		    (acked >= 40ULL || ca->clean_sentinels >= 6U))
 			inferred_drops = unacked_dups >> 3;           /* 0.125x */
 		else
 			inferred_drops = (unacked_dups * 3ULL) >> 2;  /* 0.75x */
@@ -1392,6 +1394,7 @@ static void efec_main(struct sock *sk, const struct rate_sample *rs)
 	rtx_delta = (u16)(rtx_now - ca->last_total_retrans);
 	if (rtx_delta) {
 		ca->last_total_retrans = (u16)rtx_now;
+		ca->clean_sentinels = 0;
 		rtx_delta = min_t(u32, rtx_delta, 4096U);
 	}
 
@@ -1750,7 +1753,7 @@ static unsigned int efec_nf_out(void *priv, struct sk_buff *skb,
 	is_tail   = th->fin ||
 		    ((th->psh || !before(end_seq, tp->write_seq)) &&
 		     (tp->packets_out <= 8 || ca->sparse_score >= 4));
-	is_early  = tp->bytes_acked < (u64)mss * 10ULL;
+	is_early  = tp->delivered < 10U && tp->bytes_acked < (u64)mss * 10ULL;
 
 	/* Never duplicate congestion/queue-overflow bulk traffic */
 	if (!is_sparse && (efec_rtt_is_inflated(ca, tp) || ca->ce_pct >= 20U))
@@ -1779,8 +1782,11 @@ static unsigned int efec_nf_out(void *priv, struct sk_buff *skb,
 		 * true forward loss under asymmetric reverse-only ACK drops (skip on
 		 * early handshake/short flows where every packet is latency-critical).
 		 */
-		if (!is_early && !th->fin && ((++ca->sentinel_seq) % 10U == 0U))
+		if (!is_early && !th->fin && ((++ca->sentinel_seq) % 10U == 0U)) {
+			if (ca->clean_sentinels < U8_MAX)
+				ca->clean_sentinels++;
 			return NF_ACCEPT;
+		}
 
 		if (is_thin || is_early)
 			copies = efec_copies_for_target(loss_pm, EFEC_EPS_CRITICAL_PM,
