@@ -10,7 +10,7 @@
 
 - **零配置、零写死参数**：不硬编码任何带宽上限或链路速率，冷启动由无量纲关系 `init_cwnd * MSS / RTT` 推导，自动适配从 `1ms 10Gbps LAN` 到 `250ms 卫星链路` 的全谱系网络。
 - **零用户态协同、纯单端标准 TCP**：对端可以是任意未修改的 Linux / Windows / macOS / iOS / Android 客户端，100% 兼容 RFC 标准 TCP 与 SACK/D-SACK。
-- **按连接完全隔离**：每个 TCP 连接拥有独立状态机（精确 `100 字节`，零堆分配，直接内嵌于 `inet_connection_sock.icsk_ca_priv`），同一台主机可同时服务 0% 丢包内网与 50%+ 丢包弱网客户端而互不干扰。
+- **按连接完全隔离**：每个 TCP 连接拥有独立状态机（精确 `104 字节`，零堆分配，直接内嵌于 `inet_connection_sock.icsk_ca_priv`），同一台主机可同时服务 0% 丢包内网与 50%+ 丢包弱网客户端而互不干扰。
 - **时间分集单端 Repetition-FEC**：针对延迟敏感报文（队头重传 HoL、建连初期、稀疏交互小包、真实交互尾包/FIN 及限速保护的 `SYN-ACK`），按闭式二项方程 $p^{1+r} \le \varepsilon$ 计算最优冗余副本数，并通过 `sch_fq` Earliest Departure Time (EDT) 非均匀几何间隔（`+0.75·dt`、`+2.5·dt`）分散发送，穿透相关突发丢包。
 - **抗误判、低膨胀、公平共存**：
   - 区分外生随机丢包、浅缓冲限速器反噬、深缓冲队列膨胀、ECN 标记与 ECMP 重排伪丢包；
@@ -98,10 +98,10 @@ sudo sysctl -w net.ipv4.tcp_congestion_control=elastic_fec
 sudo make install
 
 # 或注册至 DKMS（随系统内核升级自动重编）
-sudo cp -r . /usr/src/tcp_elastic_fec-1.0.0
-sudo dkms add -m tcp_elastic_fec -v 1.0.0
-sudo dkms build -m tcp_elastic_fec -v 1.0.0
-sudo dkms install -m tcp_elastic_fec -v 1.0.0
+sudo cp -r . /usr/src/tcp_elastic_fec-1.0.1
+sudo dkms add -m tcp_elastic_fec -v 1.0.1
+sudo dkms build -m tcp_elastic_fec -v 1.0.1
+sudo dkms install -m tcp_elastic_fec -v 1.0.1
 ```
 
 > 若系统开启了 Secure Boot / 模块签名强制校验（`CONFIG_MODULE_SIG_FORCE=y`），请在 `insmod` 前使用对应 MOK 或内核签名私钥对 `tcp_elastic_fec.ko` 签名。
@@ -236,8 +236,8 @@ sudo rmmod tcp_elastic_fec
    - 使用承诺重传增量 $R$（即 `tp->total_retrans` 增量）替代投机性 `TCPCB_LOST` 标记（后者在乱序晚到未重传时会被 RACK 静默清除而不产生 D-SACK）。
    - 设 3 秒滑窗内承诺重传 $R$、NF 副本 $D$、收到 D-SACK 数 $S$：
      - 当 $S > D$ 时，扣除伪重传及其在途 1-RTT 回程滞后 $L_{\text{in-flight}} = \min\left(\frac{(S - D) \cdot \text{srtt}}{T_{\text{win}}}, \frac{S - D}{2}\right)$；
-     - 当 $D > S$ 时，通过未确认副本反推 FEC 之前的真实线损；并在满足统计显著性（滑窗 `acked >= 40` 或全连接 `delivered >= 40 && total_retrans == 0`，覆盖 $\ge 4$ 个 `1-in-10` 非冗余哨兵包）且零重传时将推断权重衰减至 `0.125×`，打破反向 ACK 丢包造成的假正向丢包正反馈。
-2. **无量纲冷启动**：`init_bw = max(snd_cwnd, 10) * MSS / RTT`，全程无任何链路速率硬编码。
+     - 当 $D > S$ 时，通过未确认副本反推 FEC 之前的真实线损；并在满足统计显著性（滑窗 `acked >= 40` 或连续 $\ge 6$ 个 `1-in-10` 非冗余哨兵包零重传）且零重传时将推断权重衰减至 `0.125×`，打破反向 ACK 丢包或延迟 ACK 合并造成的假正向丢包正反馈。
+2. **无量纲冷启动**：`init_bw = 10 * MSS / RTT`（RFC 6928 IW10 常量下限），全程无任何链路速率硬编码，避免 `app_limited` 长连接窗口自激。
 3. **弹性探测、限速器反噬保护与公平退让**：
    - `EFEC_STARTUP`（`2.0×`）跟踪有效发送窗口 `min(snd_cwnd, snd_wnd/mss)` 与接收窗增长；
    - `EFEC_PROBE`（`+25%`）检验边际有效吞吐效率 $\eta = (\rho - 1)/0.25$ 与理论限速器超额丢包增量 $\Delta p_{\text{theory}} = 0.20(1-p_0)$（要求真实丢包 `>= 3%` 才可触发 `EFEC_GUARD`）；
@@ -256,7 +256,7 @@ sudo rmmod tcp_elastic_fec
 
 ### 内存布局与热路径约束
 
-- `struct efec` 总计 **100 字节**（主线 `ICSK_CA_PRIV_SIZE = 104` 字节，编译期 `BUILD_BUG_ON` 强校验）：
+- `struct efec` 总计 **104 字节**（主线 `ICSK_CA_PRIV_SIZE = 104` 字节，编译期 `BUILD_BUG_ON` 强校验）：
   - 带宽字段以 `64 B/s`（`>> 6`）定点存储为 `u32`，覆盖 `512 bps – 2.19 Tbps`；
   - 3 秒守恒滑窗 `efec_slot[3]` 共 `36` 字节，每槽 `12` 字节；
   - 前缀缓存采用 `256` 桶 × `16` 分片自旋锁（`EFEC_LOCK_STRIPES = 16`），每连接仅每 4 秒及断连时同步一次。
