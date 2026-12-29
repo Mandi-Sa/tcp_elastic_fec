@@ -1524,7 +1524,7 @@ static void efec_advance_state_machine(struct sock *sk,
 	}
 
 	case EFEC_GUARD: {
-		u32 hold_ms = clamp_t(u32, mrtt_ms * 12U, 400U, 2000U);
+		u32 hold_ms = clamp_t(u32, mrtt_ms * 8U, 300U, 900U);
 
 		if (round_done) {
 			if (ca->probe_rounds < 15U)
@@ -1568,15 +1568,18 @@ static void efec_advance_state_machine(struct sock *sk,
 				break;
 			}
 			/* Active system identification outcome:
-			 * Only confirm rate-invariant exogenous wire loss when
-			 * loss persisted (>= 15%) WITHOUT dropping > 10% across
-			 * two distinct rates (dp/dR ~ 0). Never set policer_verified
-			 * while loss is still actively dropping (loss_dropped == true),
-			 * so steep multi-step policer cliffs (e.g. 100M->10M) always
-			 * converge cleanly to 0% policer loss.
+			 * Confirm exogenous/soft-QoS wire loss when loss persisted
+			 * (>= 15%) without dropping > 10% across two distinct rates
+			 * (dp/dR ~ 0), OR when >= 20% loss still persists even after
+			 * exhausting both step-downs (soft probabilistic QoS with
+			 * high baseline wire loss; clean drop policers converge to
+			 * ~0% fresh rs->losses by step 1). Only restore probe_base_bw
+			 * when !loss_dropped so rate-dependent soft-QoS keeps its
+			 * cleaner operating point without re-entering GUARD in a loop.
 			 */
 			if (ca->guard_base_loss_pct == 0 && ca->loss_pm >= 150U &&
-			    !loss_dropped) {
+			    (!loss_dropped ||
+			     (ca->guard_steps >= 2U && ca->loss_pm >= 200U))) {
 				ca->policer_verified = 1;
 				/* If step 0->1 saw a real policer slope (guard_steps >= 2),
 				 * keep probe-interval backoff (backfire_streak >= 2) so
@@ -1587,7 +1590,7 @@ static void efec_advance_state_machine(struct sock *sk,
 					ca->backfire_streak = max_t(u8, ca->backfire_streak, 2U);
 				else
 					ca->backfire_streak = 0;
-				if (probe_base_bw > est_bw) {
+				if (!loss_dropped && probe_base_bw > est_bw) {
 					u32 r64 = efec_bw_pack(probe_base_bw);
 
 					ca->btl_bw64 = r64;
