@@ -380,7 +380,6 @@ static bool efec_hint_lookup(const struct sock *sk, u64 *bw_out, u16 *loss_out)
 	u16 v6[3];
 	unsigned long flags;
 	bool hit = false;
-
 	if (!READ_ONCE(hint_enable))
 		return false;
 
@@ -475,6 +474,7 @@ struct efec {
 	u32 btl_bw64;              /* current epoch peak delivery rate (64 B/s) */
 	u32 btl_bw_prev64;         /* previous epoch peak delivery rate (64 B/s) */
 	u32 probe_base_bw64;       /* baseline est_bw at PROBE/STARTUP step */
+	u32 round_bw64;            /* latest single-round peak delivery rate (64 B/s) */
 	u32 min_rtt_us;            /* tracked propagation min_rtt (us) */
 	u32 last_dup_seq;          /* dedup guard against <5ms re-duplication */
 	u32 round_start_delivered; /* packet-timed RTT round boundary */
@@ -492,23 +492,27 @@ struct efec {
 	u16 loss_pm;               /* smoothed pre-FEC wire loss (permille) */
 	u16 probe_base_loss_pm;    /* loss_pm snapshot before PROBE */
 	u16 hint_loss_pm;          /* initial decaying prefix prior */
+	u16 round_min_rtt_ms;      /* order-statistic min RTT in current round (ms) */
 
 	u8  dup_proactive_win;     /* proactive dups in current 1s window (0..100) */
 	u8  dup_rtx_win;           /* non-HoL retrans dups in current 1s window (0..60) */
 	u8  dup_hol_win;           /* HoL retrans dups in current 1s window (0..160) */
-	u8  mode;                  /* enum efec_mode */
-	u8  guarded;               /* 1 when policer/bloat guard active */
-	u8  backfire_streak;
-	u8  startup_full_cnt;
-	u8  probe_rounds;
-	u8  rtt_inflated_cnt;
-	u8  sparse_score;          /* 0..10 interactive/sparse hysteresis */
-	u8  guard_base_loss_pct;   /* pre-probe baseline loss % during GUARD */
 	u8  sentinel_seq;          /* modulo counter for 1-in-10 un-duplicated sentinel */
-	u8  ce_pct;                /* smoothed ECN-CE ratio (0..100%) */
 	u8  initialized;           /* 1 after efec_init(); guards pre-6.13 uninit release() */
 	u8  clean_sentinels;       /* consecutive un-duplicated sentinels without retrans */
-	u8  _pad[3];
+	u8  guard_base_loss_pct;   /* pre-probe baseline loss % during GUARD */
+	u8  ce_pct;                /* smoothed ECN-CE ratio (0..100%) */
+	u8  mode:3,                /* enum efec_mode */
+	    guarded:1,             /* 1 when policer/bloat guard active */
+	    startup_full_cnt:3,
+	    policer_verified:1;    /* 1 after downward check confirmed exogenous loss */
+	u8  backfire_streak:3,     /* 0..7 consecutive policer backfires */
+	    rtt_inflated_cnt:3,    /* 0..7 consecutive queue-inflated rounds */
+	    probe_gain_streak:2;   /* 0..3 consecutive elastic PROBE gains */
+	u8  probe_rounds:4,        /* 0..15 rounds in PROBE/GUARD */
+	    sparse_score:4;        /* 0..10 interactive/sparse hysteresis */
+	u8  burst_loss_streak:3,   /* 0..7 correlated burst-loss horizon level */
+	    _rsvd:5;               /* reserved RX-only flags */
 
 	struct efec_slot slots[EFEC_LOSS_SLOTS]; /* 36 bytes -> total 104 bytes */
 };
@@ -863,10 +867,6 @@ static void efec_update_min_rtt(struct efec *ca, const struct tcp_sock *tp,
 	if (!sample_rtt)
 		return;
 
-	/* Ignore bimodal ECMP reordering shortcut outliers (< 65% of srtt) when
-	 * heavy packet reordering is actively observed so min_rtt tracks the
-	 * primary propagation path rather than isolated early-arriving packets.
-	 */
 	if (tp->reord_seen > 8U && srtt && sample_rtt < div_u64((u64)srtt * 65ULL, 100ULL))
 		return;
 
@@ -898,14 +898,22 @@ static void efec_update_bw(struct efec *ca, const struct tcp_sock *tp,
 
 	dr = min_t(u64, dr, EFEC_MAX_PACING_RATE);
 
-	/* Reject tiny sub-RTT ACK-compression spikes on small bursts */
+	/* Reject tiny sub-RTT ACK-compression spikes on small bursts or >2x jumps */
 	if (ca->min_rtt_us > 4000U &&
 	    rs->interval_us < (long)(ca->min_rtt_us >> 3) &&
-	    rs->delivered < 4)
+	    (rs->delivered < 4 ||
+	     (ca->btl_bw64 && dr > efec_bw_unpack(ca->btl_bw64) * 2ULL)))
 		return;
 
 	*dr_out = dr;
 	dr64 = efec_bw_pack(dr);
+
+	if (!rs->is_app_limited && dr64 > ca->round_bw64)
+		ca->round_bw64 = dr64;
+
+	/* Never inflate btl_bw above the guarded ceiling while inside EFEC_GUARD */
+	if (ca->mode == EFEC_GUARD)
+		return;
 
 	if (rs->is_app_limited && dr64 < ca->btl_bw64)
 		return;
@@ -971,8 +979,8 @@ static void efec_update_sparse_score(struct efec *ca,
 }
 
 /* Scale-free 3-sigma deep-buffer queuing delay detector:
- * Requires srtt - min_rtt to exceed 3*rttvar (distinguishes steady standing
- * queues from bimodal ECMP reordering jitter).
+ * Requires srtt - min_rtt to exceed 3*mdev (distinguishes steady standing
+ * queues where mdev is small from bimodal ECMP reordering jitter).
  */
 static bool efec_rtt_is_inflated(const struct efec *ca,
 				 const struct tcp_sock *tp)
@@ -996,10 +1004,18 @@ static void efec_enter_guard(struct efec *ca, u64 safe_bw,
 
 	ca->mode = EFEC_GUARD;
 	ca->guarded = 1;
+	ca->probe_rounds = 0;
+	ca->probe_gain_streak = 0;
 	ca->state_ts_ms = now_ms16;
 	ca->btl_bw64 = clamped64;
 	ca->btl_bw_prev64 = clamped64;
+	ca->probe_base_bw64 = clamped64;
 	ca->bw_epoch_ms = now_ms16;
+	/* Flush policer-overshoot loss slots so GUARD measures clean wire loss
+	 * at the guarded safe_bw rate rather than re-triggering R = C/(1-p).
+	 */
+	memset(ca->slots, 0, sizeof(ca->slots));
+	ca->loss_pm = base_loss_pm;
 	ca->guard_base_loss_pct = (u8)min_t(u16, base_loss_pm / 10U, 65U);
 	atomic64_inc(&stat_guarded_events);
 }
@@ -1013,9 +1029,15 @@ static void efec_advance_state_machine(struct sock *sk,
 	struct efec *ca = inet_csk_ca(sk);
 	bool round_done = false;
 	u64 est_bw = efec_est_bw(ca);
+	u64 round_bw = efec_bw_unpack(ca->round_bw64);
+	u64 cur_bw_sample = round_bw ? round_bw : dr;
 	u64 probe_base_bw = efec_bw_unpack(ca->probe_base_bw64);
 	u32 mrtt_ms = max_t(u32, ca->min_rtt_us / USEC_PER_MSEC, 2U);
 	u32 mss = max_t(u32, tp->mss_cache, 536U);
+	u64 bdp_pkts = div_u64(mul_u64_u32_div(est_bw,
+					       efec_rtt_us(ca, tp),
+					       USEC_PER_SEC),
+			       mss);
 	bool ecn_congested = ca->ce_pct >= 5U;
 
 	if (rs->delivered > 0 &&
@@ -1023,12 +1045,20 @@ static void efec_advance_state_machine(struct sock *sk,
 		round_done = true;
 		ca->round_start_delivered = tp->delivered;
 
+		/* Scale-invariant 3-sigma standing-queue detector:
+		 * For any zero-queue physical delay on [a, a+W], E[srtt] = a + W/2
+		 * and rttvar = W/4, so srtt <= min_rtt + 3*rttvar holds regardless of
+		 * W (whether 100ms ECMP or 500ms correlated physical steps). Adding a
+		 * standing bottleneck queue Q shifts srtt by +Q while rttvar stays W/4,
+		 * triggering cleanly whenever Q > W/4 without false positives on jitter.
+		 */
 		if (efec_rtt_is_inflated(ca, tp)) {
-			if (ca->rtt_inflated_cnt < 16)
+			if (ca->rtt_inflated_cnt < 7U)
 				ca->rtt_inflated_cnt++;
 		} else {
 			ca->rtt_inflated_cnt = 0;
 		}
+
 	}
 
 	switch (ca->mode) {
@@ -1041,8 +1071,14 @@ static void efec_advance_state_machine(struct sock *sk,
 		if (!round_done)
 			break;
 
-		/* Immediate exit on ECN AQM marking or deep-buffer bloat */
-		if ((ecn_congested || ca->rtt_inflated_cnt >= 2) && est_bw > 0) {
+		/* Immediate exit on ECN AQM marking or deep-buffer bloat (under heavy
+		 * reordering, wait for bandwidth plateau so physical RTT steps do not
+		 * abort STARTUP prematurely).
+		 */
+		if ((ecn_congested ||
+		     (ca->rtt_inflated_cnt >= 2 &&
+		      (tp->reord_seen <= 8U || ca->startup_full_cnt >= 1U))) &&
+		    est_bw > 0) {
 			ca->guarded = 1;
 			ca->mode = EFEC_DRAIN;
 			ca->state_ts_ms = now_ms16;
@@ -1053,6 +1089,24 @@ static void efec_advance_state_machine(struct sock *sk,
 		wnd_kb = (u16)min_t(u32, tp->snd_wnd >> 10, U16_MAX);
 		if (rs->is_app_limited) {
 			ca->last_snd_wnd_kb = wnd_kb;
+			break;
+		}
+
+		/* Token-bucket depletion cliff in STARTUP: delivery rate plunged
+		 * while loss surged heavily (>30% above baseline) after meaningful
+		 * volume (>=64 pkts) -> clamp immediately to post-bucket rate.
+		 * Guard against early Gilbert bursts or spurious reordering spikes.
+		 */
+		if (tp->delivered >= 64 && est_bw > 0 && cur_bw_sample > 0 &&
+		    (tp->reord_seen <= 8U || ca->loss_pm >= 450U) &&
+		    cur_bw_sample < div_u64(est_bw * 60ULL, 100ULL) &&
+		    ca->loss_pm >= ca->probe_base_loss_pm + 300U) {
+			u64 safe = dr ? min(cur_bw_sample, dr) : cur_bw_sample;
+
+			ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
+			atomic64_inc(&stat_backfires);
+			efec_enter_guard(ca, safe, 0U, now_ms16);
+			ca->startup_full_cnt = 0;
 			break;
 		}
 
@@ -1074,15 +1128,19 @@ static void efec_advance_state_machine(struct sock *sk,
 		} else if (tp->delivered >= 24 && pipe_active) {
 			u32 policer_dp = max_t(u32, (1000U - ca->probe_base_loss_pm) / 5U, 80U);
 
-			if (tp->delivered >= 64 &&
+			if (tp->delivered >= 32 &&
+			    (tp->reord_seen <= 8U || ca->loss_pm >= 350U) &&
 			    probe_base_bw > 0 &&
 			    est_bw < probe_base_bw + (probe_base_bw >> 4) &&
 			    ca->loss_pm >= ca->probe_base_loss_pm + policer_dp) {
-				ca->backfire_streak++;
+				ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
 				if (ca->backfire_streak >= 2) {
+					u64 safe = cur_bw_sample ?
+						   min(est_bw, cur_bw_sample) : est_bw;
+
 					atomic64_inc(&stat_backfires);
-					efec_enter_guard(ca, max(est_bw, probe_base_bw),
-							 ca->probe_base_loss_pm, now_ms16);
+					efec_enter_guard(ca, safe, 0U, now_ms16);
+					ca->startup_full_cnt = 0;
 					break;
 				}
 			}
@@ -1097,42 +1155,12 @@ static void efec_advance_state_machine(struct sock *sk,
 	}
 
 	case EFEC_DRAIN: {
-		u64 bdp_pkts = div_u64(mul_u64_u32_div(est_bw,
-						       efec_rtt_us(ca, tp),
-						       USEC_PER_SEC),
-				       mss);
 		bool drain_timeout = efec_elapsed_ms16(now_ms16, ca->state_ts_ms) >=
 				     max(mrtt_ms * 3U, 80U);
 
 		if ((!efec_rtt_is_inflated(ca, tp) && ca->ce_pct < 5U &&
 		     tp->packets_out <= max_t(u64, bdp_pkts, 8ULL)) ||
 		    drain_timeout) {
-			/* Re-anchor min_rtt ONLY when heavy ECMP reordering produced a
-			 * bimodal shortcut outlier (min_rtt < 65% of srtt). Never fires
-			 * on shared-queue congestion (where reord_seen is near 0).
-			 */
-			if (drain_timeout && efec_rtt_is_inflated(ca, tp) &&
-			    tp->reord_seen > 16U && ca->ce_pct < 5U &&
-			    ca->min_rtt_us < div_u64((u64)(tp->srtt_us >> 3) * 65ULL, 100ULL)) {
-				ca->min_rtt_us = tp->srtt_us >> 3;
-				ca->min_rtt_ts_ms = now_ms16;
-				ca->rtt_inflated_cnt = 0;
-				ca->guarded = 0;
-				if (est_bw > 0 && !rs->is_app_limited) {
-					u32 est64 = efec_bw_pack(est_bw);
-
-					ca->probe_base_bw64 = est64;
-					ca->probe_base_loss_pm = ca->loss_pm;
-					ca->btl_bw_prev64 = est64;
-					ca->btl_bw64 = 0;
-					ca->bw_epoch_ms = now_ms16;
-					ca->probe_rounds = 0;
-					ca->mode = EFEC_PROBE;
-					ca->state_ts_ms = now_ms16;
-					atomic64_inc(&stat_probe_ups);
-					break;
-				}
-			}
 			ca->guarded = 0;
 			ca->mode = EFEC_CRUISE;
 			ca->state_ts_ms = now_ms16;
@@ -1145,10 +1173,17 @@ static void efec_advance_state_machine(struct sock *sk,
 		u32 probe_interval_ms;
 
 		/* Deep-buffer standing queue or ECN AQM marking -> drain & competitive yield.
-		 * Uses D-SACK-cleaned ca->loss_pm so spurious reordering never causes cuts.
+		 * Uses D-SACK-cleaned ca->loss_pm; cuts btl_bw ONLY on confirmed tail-drop
+		 * or ECN congestion (never slashing btl_bw on zero-loss delay inflation
+		 * alone, preserving 50/50 BBRv3 coexistence and high-jitter throughput).
 		 */
-		if (round_done && (ca->rtt_inflated_cnt >= 2 || ca->ce_pct >= 10U)) {
-			if (ca->rtt_inflated_cnt >= 2 && ca->loss_pm >= 20U) {
+		if (round_done && (ca->ce_pct >= 10U ||
+				   (ca->rtt_inflated_cnt >= ((tp->reord_seen > 8U) ? 3U : 2U) &&
+				    (tp->reord_seen <= 8U ||
+				     tp->packets_out > max_t(u64, bdp_pkts, 12ULL))))) {
+			u16 loss_yield_thresh = (tp->reord_seen > 8U) ? 80U : 20U;
+
+			if (ca->rtt_inflated_cnt >= 2 && ca->loss_pm >= loss_yield_thresh) {
 				u32 y64 = efec_bw_pack(max_t(u64, div_u64(est_bw * 85ULL, 100ULL),
 							     EFEC_MIN_PACING_RATE));
 
@@ -1169,27 +1204,45 @@ static void efec_advance_state_machine(struct sock *sk,
 			break;
 		}
 
+		/* Policer fixed-point breaker: if unverified high loss (>=30%) persists
+		 * in CRUISE, run one brief downward check at 0.90*round_bw with 0%
+		 * amplification to separate drop-policers (loss collapses to ~0) from
+		 * exogenous wire loss (loss stays high -> marks policer_verified=1).
+		 */
+		if (round_done && !rs->is_app_limited && !ca->policer_verified &&
+		    ca->loss_pm >= 300U && tp->delivered >= 64 && cur_bw_sample > 0 &&
+		    (tp->reord_seen <= 8U || ca->loss_pm >= 450U)) {
+			ca->probe_base_bw64 = efec_bw_pack(est_bw);
+			efec_enter_guard(ca, min(est_bw, cur_bw_sample), 0U, now_ms16);
+			break;
+		}
+
 		/* Mid-flow sudden capacity collapse detection (scale-invariant) */
-		if (round_done && !rs->is_app_limited && dr > 0 && est_bw > 0) {
+		if (round_done && !rs->is_app_limited && cur_bw_sample > 0 && est_bw > 0) {
 			u32 sudden_dp = max_t(u32, (1000U - ca->probe_base_loss_pm) / 5U, 80U);
 
-			if (dr < div_u64(est_bw * 65ULL, 100ULL) &&
+			if ((tp->reord_seen <= 8U || ca->loss_pm >= 350U) &&
+			    cur_bw_sample < div_u64(est_bw * 65ULL, 100ULL) &&
 			    ca->loss_pm >= ca->probe_base_loss_pm + sudden_dp) {
-				ca->backfire_streak++;
+				ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
 				if (ca->backfire_streak >= 2) {
+					ca->policer_verified = 0;
 					atomic64_inc(&stat_backfires);
-					efec_enter_guard(ca, div_u64(dr * 110ULL, 100ULL),
-							 ca->probe_base_loss_pm, now_ms16);
+					efec_enter_guard(ca, cur_bw_sample, 0U, now_ms16);
 					break;
 				}
-			} else {
-				ca->backfire_streak = 0;
+			} else if (ca->loss_pm < ca->probe_base_loss_pm + 50U &&
+				   ca->backfire_streak > 0 &&
+				   efec_elapsed_ms16(now_ms16, ca->state_ts_ms) >= 4000U) {
+				ca->backfire_streak--;
 			}
 		}
 
-		probe_interval_ms = clamp_t(u32, mrtt_ms * 14U, 400U, 3500U);
+		probe_interval_ms = clamp_t(u32, mrtt_ms * 16U, 500U, 3500U);
 		if (ca->backfire_streak)
-			probe_interval_ms <<= 1;
+			probe_interval_ms = min_t(u32,
+						  probe_interval_ms << min_t(u8, ca->backfire_streak, 4),
+						  8000U);
 
 		if (!rs->is_app_limited && !ecn_congested &&
 		    est_bw > 0 &&
@@ -1202,6 +1255,7 @@ static void efec_advance_state_machine(struct sock *sk,
 			ca->btl_bw64 = 0;
 			ca->bw_epoch_ms = now_ms16;
 			ca->probe_rounds = 0;
+			ca->probe_gain_streak = 0;
 			ca->mode = EFEC_PROBE;
 			ca->state_ts_ms = now_ms16;
 			atomic64_inc(&stat_probe_ups);
@@ -1213,26 +1267,58 @@ static void efec_advance_state_machine(struct sock *sk,
 		u8 target_rounds = (ca->probe_base_loss_pm >= 150) ? 3 : 2;
 		u64 probe_bw;
 		u32 ratio_pm, policer_dp;
+		bool loss_spiked;
 
-		if (round_done)
+		if (round_done && ca->probe_rounds < 15U)
 			ca->probe_rounds++;
 
 		/* Abort probe immediately on ECN marking or deep queue buildup */
-		if (ecn_congested || ca->rtt_inflated_cnt >= 2) {
+		if (ecn_congested ||
+		    (ca->rtt_inflated_cnt >= 2 &&
+		     (tp->reord_seen <= 8U || tp->packets_out > max_t(u64, bdp_pkts, 12ULL)))) {
 			u64 cur_bw = ca->btl_bw64 ? efec_bw_unpack(ca->btl_bw64) : probe_base_bw;
-			u64 safe = min(cur_bw, probe_base_bw);
-			u32 safe64;
+			u16 loss_yield_thresh = (tp->reord_seen > 8U) ? 80U : 30U;
 
-			if ((ca->rtt_inflated_cnt >= 2 && ca->loss_pm >= 20U) ||
-			    ca->ce_pct >= 15U)
+			if ((ca->rtt_inflated_cnt >= 2 && ca->loss_pm >= loss_yield_thresh) ||
+			    ca->ce_pct >= 15U) {
+				u64 safe = min(cur_bw, probe_base_bw);
+				u32 safe64;
+
 				safe = max_t(u64, div_u64(safe * 90ULL, 100ULL),
 					     EFEC_MIN_PACING_RATE);
-			safe64 = efec_bw_pack(safe);
-			ca->btl_bw64 = safe64;
-			ca->btl_bw_prev64 = safe64;
+				safe64 = efec_bw_pack(safe);
+				ca->btl_bw64 = safe64;
+				ca->btl_bw_prev64 = safe64;
+			} else {
+				/* Zero-loss transient queue: preserve baseline and drain. */
+				ca->btl_bw64 = efec_bw_pack(max(cur_bw, probe_base_bw));
+				ca->btl_bw_prev64 = efec_bw_pack(probe_base_bw);
+			}
+			ca->probe_gain_streak = 0;
 			ca->guarded = 1;
 			ca->mode = EFEC_DRAIN;
 			ca->state_ts_ms = now_ms16;
+			break;
+		}
+
+		/* Early policer abort during PROBE: if a clean-baseline probe
+		 * immediately triggers >= 12% loss on round 1, bail out before
+		 * wasting a second full round into the drop policer.
+		 */
+		if (ca->probe_rounds >= 1U && ca->probe_base_loss_pm < 20U &&
+		    (tp->reord_seen <= 8U || ca->loss_pm >= 350U) &&
+		    ca->loss_pm >= 120U) {
+			u64 post_bw = dr ? min(cur_bw_sample ? cur_bw_sample : dr, dr) :
+				      efec_bw_unpack(ca->btl_bw64);
+			u64 floor_bw = div_u64(probe_base_bw * 75ULL, 100ULL);
+			u64 safe_bw = post_bw ?
+				      min(probe_base_bw, max(post_bw, floor_bw)) :
+				      div_u64(probe_base_bw * 90ULL, 100ULL);
+
+			ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
+			ca->policer_verified = 0;
+			atomic64_inc(&stat_backfires);
+			efec_enter_guard(ca, safe_bw, 0U, now_ms16);
 			break;
 		}
 
@@ -1244,16 +1330,20 @@ static void efec_advance_state_machine(struct sock *sk,
 		ratio_pm = probe_base_bw ?
 			   (u32)min_t(u64, div64_u64(probe_bw * 1000ULL, probe_base_bw), 4000ULL) :
 			   1000U;
+		policer_dp = max_t(u32, (1000U - ca->probe_base_loss_pm) / 10U, 40U);
+		loss_spiked = (ca->loss_pm >= 80U && ca->probe_base_loss_pm < 20U) ||
+			      (ca->loss_pm >= ca->probe_base_loss_pm + policer_dp);
 
-		/* Case 1: Elastic headroom (eta >= 0.32 -> ratio_pm >= 1080) */
-		if (ratio_pm >= 1080U) {
+		/* Case 1: Elastic headroom (eta >= 0.32 -> ratio_pm >= 1080) without loss surge */
+		if (ratio_pm >= 1080U && !loss_spiked) {
 			u32 p64 = efec_bw_pack(probe_bw);
+			bool was_policed = (ca->backfire_streak >= 2U);
 
 			atomic64_inc(&stat_probe_gains);
 			ca->backfire_streak = 0;
 			ca->guarded = 0;
 			ca->btl_bw_prev64 = p64;
-			if (ratio_pm >= 1160U && !rs->is_app_limited) {
+			if (ratio_pm >= 1160U && !rs->is_app_limited && !was_policed) {
 				ca->probe_base_bw64 = p64;
 				ca->probe_base_loss_pm = ca->loss_pm;
 				ca->btl_bw64 = 0;
@@ -1269,22 +1359,28 @@ static void efec_advance_state_machine(struct sock *sk,
 		}
 
 		/* Case 2: Shallow-buffer policer backfire (requires real loss >= 3%) */
-		policer_dp = max_t(u32, (1000U - ca->probe_base_loss_pm) / 10U, 40U);
-		if (ca->loss_pm >= 30U && ratio_pm < 1050U &&
-		    (ca->loss_pm >= ca->probe_base_loss_pm + policer_dp ||
-		     (probe_bw > 0 && ratio_pm < 900U))) {
-			u64 safe_bw = max(probe_bw,
-					  div_u64(probe_base_bw * 88ULL, 100ULL));
+		if (ca->loss_pm >= 30U &&
+		    (tp->reord_seen <= 8U || ca->loss_pm >= 300U) &&
+		    (loss_spiked || (probe_bw > 0 && ratio_pm < 900U))) {
+			u64 post_bw = dr ? min(probe_bw ? probe_bw : dr, dr) : probe_bw;
+			u64 floor_bw = div_u64(probe_base_bw * 75ULL, 100ULL);
+			u64 safe_bw = post_bw ?
+				      min(probe_base_bw, max(post_bw, floor_bw)) :
+				      div_u64(probe_base_bw * 90ULL, 100ULL);
 
-			ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 8);
+			ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
+			ca->policer_verified = 0;
 			atomic64_inc(&stat_backfires);
-			efec_enter_guard(ca, safe_bw, ca->probe_base_loss_pm, now_ms16);
+			efec_enter_guard(ca, safe_bw,
+					 min_t(u16, ca->probe_base_loss_pm, 250U),
+					 now_ms16);
 			break;
 		}
 
-		/* Case 3: Steady bottleneck -> cruise */
+		/* Case 3: Steady bottleneck */
 		ca->btl_bw64 = efec_bw_pack(max(probe_bw, probe_base_bw));
 		ca->btl_bw_prev64 = ca->btl_bw64;
+		ca->guarded = 0;
 		ca->mode = EFEC_CRUISE;
 		ca->state_ts_ms = now_ms16;
 		ca->probe_base_loss_pm = ca->loss_pm;
@@ -1292,9 +1388,54 @@ static void efec_advance_state_machine(struct sock *sk,
 	}
 
 	case EFEC_GUARD: {
-		u32 hold_ms = clamp_t(u32, mrtt_ms * 15U, 500U, 3000U);
+		u32 hold_ms = clamp_t(u32, mrtt_ms * 12U, 400U, 2000U);
 
-		if (efec_elapsed_ms16(now_ms16, ca->state_ts_ms) >= hold_ms) {
+		if (round_done) {
+			if (ca->probe_rounds < 15U)
+				ca->probe_rounds++;
+			/* After 3 rounds at the guarded rate, pre-guard in-flight
+			 * policer drops have fully cleared; flush loss slots once
+			 * more so rounds 4..6 measure pure wire loss at 0.90*safe_bw.
+			 */
+			if (ca->probe_rounds == 3U) {
+				memset(ca->slots, 0, sizeof(ca->slots));
+				ca->loss_pm = (u16)ca->guard_base_loss_pct * 10U;
+			}
+		}
+
+		if (ca->probe_rounds >= 6U &&
+		    efec_elapsed_ms16(now_ms16, ca->state_ts_ms) >= hold_ms) {
+			/* If loss STILL exceeds 55% even after draining at 0.90*safe_bw,
+			 * safe_bw itself was above the policer -> step down further.
+			 */
+			if (ca->guard_base_loss_pct == 0 && ca->loss_pm > 550U) {
+				u64 post_bw = dr ? min(cur_bw_sample ? cur_bw_sample : dr, dr) :
+					      cur_bw_sample;
+				u64 lower = post_bw ?
+					    min(post_bw, div_u64(est_bw * 75ULL, 100ULL)) :
+					    div_u64(est_bw * 75ULL, 100ULL);
+
+				efec_enter_guard(ca, lower, 0U, now_ms16);
+				break;
+			}
+			/* Active system identification outcome:
+			 * If loss stayed in [15%, 55%] at 0.90*safe_bw with 0%
+			 * amplification after full drain, loss is exogenous wire loss.
+			 * Otherwise loss collapsed -> confirmed policer; back off probe timer.
+			 */
+			if (ca->guard_base_loss_pct == 0 && ca->loss_pm >= 150U) {
+				ca->policer_verified = 1;
+				ca->backfire_streak = 0;
+				if (tp->delivered < 256U) {
+					ca->guarded = 0;
+					ca->mode = EFEC_STARTUP;
+					ca->state_ts_ms = now_ms16;
+					ca->probe_base_loss_pm = ca->loss_pm;
+					break;
+				}
+			} else if (ca->loss_pm < 80U && ca->backfire_streak < 2U) {
+				ca->backfire_streak = 2U;
+			}
 			ca->guarded = 0;
 			ca->mode = EFEC_CRUISE;
 			ca->state_ts_ms = now_ms16;
@@ -1302,6 +1443,11 @@ static void efec_advance_state_machine(struct sock *sk,
 		}
 		break;
 	}
+	}
+
+	if (round_done) {
+		ca->round_bw64 = dr ? efec_bw_pack(dr) : 0;
+		ca->round_min_rtt_ms = 0;
 	}
 }
 
@@ -1333,7 +1479,7 @@ static void efec_compute_pacing_and_cwnd(struct sock *sk)
 
 	case EFEC_DRAIN:
 		pacing_gain_pm = 750U;
-		cwnd_gain = 18U;
+		cwnd_gain = (ca->rtt_inflated_cnt >= 2U) ? 12U : 16U;
 		base_bw = max_t(u64, est_bw, EFEC_MIN_PACING_RATE);
 		eff_loss_pm = 0U;
 		break;
@@ -1348,8 +1494,8 @@ static void efec_compute_pacing_and_cwnd(struct sock *sk)
 		break;
 
 	case EFEC_GUARD:
-		pacing_gain_pm = 950U;
-		cwnd_gain = 20U;
+		pacing_gain_pm = 900U;
+		cwnd_gain = 18U;
 		base_bw = max_t(u64, est_bw, EFEC_MIN_PACING_RATE);
 		eff_loss_pm = min_t(u32, eff_loss_pm, (u32)ca->guard_base_loss_pct * 10U);
 		min_ack_pm = max_t(u32, min_ack_pm, 600U);
@@ -1357,10 +1503,14 @@ static void efec_compute_pacing_and_cwnd(struct sock *sk)
 
 	case EFEC_CRUISE:
 	default:
-		/* Smooth ECN-proportional pacing trim (1.00x -> 0.85x under ECN) */
-		pacing_gain_pm = (ca->ce_pct >= 3U) ?
-				 max_t(u32, 1000U - (u32)ca->ce_pct * 5U, 850U) :
-				 1000U;
+		if (ca->ce_pct >= 3U) {
+			pacing_gain_pm = max_t(u32, 1000U - (u32)ca->ce_pct * 5U, 850U);
+		} else if (ca->backfire_streak >= 2U && !ca->policer_verified) {
+			pacing_gain_pm = 980U;
+			eff_loss_pm = 0U;
+		} else {
+			pacing_gain_pm = 1000U;
+		}
 		if (efec_rtt_is_inflated(ca, tp) || ca->ce_pct >= 5U)
 			eff_loss_pm = 0U;
 		cwnd_gain = clamp_t(u32,
