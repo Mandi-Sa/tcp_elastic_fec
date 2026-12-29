@@ -602,9 +602,9 @@ static u16 efec_effective_loss_pm(const struct efec *ca,
 {
 	u16 sec = efec_sock_sec16(tp);
 	u64 acked = 0, losses = 0, dups = 0, dsacks = 0;
-	u64 eff_losses, wire_total, wire_lost, tcp_total;
+	u64 eff_losses, wire_total, wire_lost, tcp_total, blend_n;
 	u32 active_slots = 0;
-	u16 raw_pm;
+	u16 raw_pm, hint_pm;
 	int i;
 
 	for (i = 0; i < EFEC_LOSS_SLOTS; i++) {
@@ -622,8 +622,15 @@ static u16 efec_effective_loss_pm(const struct efec *ca,
 	}
 
 	tcp_total = acked + losses;
-	if (tcp_total == 0)
-		return ca->hint_loss_pm;
+	blend_n = max_t(u64, tcp_total, (u64)tp->delivered);
+	hint_pm = (blend_n < EFEC_HINT_BLEND_SAMPLES) ? ca->hint_loss_pm : 0U;
+
+	if (tcp_total == 0) {
+		if (!hint_pm)
+			return 0;
+		return (u16)div64_u64((u64)hint_pm * (EFEC_HINT_BLEND_SAMPLES - blend_n),
+				      EFEC_HINT_BLEND_SAMPLES);
+	}
 
 	if (dsacks > dups) {
 		u64 spurious = dsacks - dups;
@@ -662,22 +669,22 @@ static u16 efec_effective_loss_pm(const struct efec *ca,
 
 	if (tcp_total < EFEC_MIN_LOSS_SAMPLES) {
 		if (eff_losses > 0)
-			return max_t(u16, min_t(u16, raw_pm, 450U), ca->hint_loss_pm);
-		if (ca->hint_loss_pm) {
-			u64 rem = EFEC_HINT_BLEND_SAMPLES - tcp_total;
+			return max_t(u16, min_t(u16, raw_pm, 450U), hint_pm);
+		if (hint_pm) {
+			u64 rem = EFEC_HINT_BLEND_SAMPLES - blend_n;
 
-			return (u16)div64_u64((u64)raw_pm * tcp_total +
-					      (u64)ca->hint_loss_pm * rem,
+			return (u16)div64_u64((u64)raw_pm * blend_n +
+					      (u64)hint_pm * rem,
 					      EFEC_HINT_BLEND_SAMPLES);
 		}
 		return 0;
 	}
 
-	if (tcp_total < EFEC_HINT_BLEND_SAMPLES && ca->hint_loss_pm) {
-		u64 rem = EFEC_HINT_BLEND_SAMPLES - tcp_total;
+	if (hint_pm) {
+		u64 rem = EFEC_HINT_BLEND_SAMPLES - blend_n;
 
-		return (u16)div64_u64((u64)raw_pm * tcp_total +
-				      (u64)ca->hint_loss_pm * rem,
+		return (u16)div64_u64((u64)raw_pm * blend_n +
+				      (u64)hint_pm * rem,
 				      EFEC_HINT_BLEND_SAMPLES);
 	}
 
@@ -818,7 +825,9 @@ static void efec_release(struct sock *sk)
 	ca->initialized = 0;
 
 	bw = efec_est_bw(ca);
-	if (tp->delivered >= EFEC_MIN_LOSS_SAMPLES) {
+	if (tp->delivered >= EFEC_HINT_BLEND_SAMPLES ||
+	    (tp->delivered >= EFEC_MIN_LOSS_SAMPLES &&
+	     (!ca->hint_loss_pm || tp->total_retrans > 0))) {
 		u16 loss_pm = efec_effective_loss_pm(ca, tp);
 		u64 bw_for_hint = (ca->sparse_score < 5 && tp->delivered >= 64) ? bw : 0;
 		u16 mrtt_ms = (u16)min_t(u32, ca->min_rtt_us / USEC_PER_MSEC, U16_MAX);
@@ -1409,13 +1418,16 @@ static void efec_main(struct sock *sk, const struct rate_sample *rs)
 	efec_update_ecn(ca, tp, rs);
 	efec_update_sparse_score(ca, tp, rs);
 
+	if (ca->hint_loss_pm && tp->delivered >= EFEC_HINT_BLEND_SAMPLES)
+		ca->hint_loss_pm = 0;
+
 	raw_loss_pm = efec_effective_loss_pm(ca, tp);
 	if (raw_loss_pm > ca->loss_pm)
 		ca->loss_pm = (u16)((ca->loss_pm + raw_loss_pm) >> 1);
 	else
 		ca->loss_pm = (u16)((ca->loss_pm * 3U + raw_loss_pm) >> 2);
 
-	if (tp->delivered >= EFEC_MIN_LOSS_SAMPLES &&
+	if (tp->delivered >= EFEC_HINT_BLEND_SAMPLES &&
 	    efec_elapsed_ms16(now_ms16, ca->hint_sync_ms) >= 4000U) {
 		u64 bw_for_hint = (ca->sparse_score < 5 && tp->delivered >= 64) ?
 				  efec_est_bw(ca) : 0;
