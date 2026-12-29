@@ -603,7 +603,7 @@ static u16 efec_effective_loss_pm(const struct efec *ca,
 	u16 sec = efec_sock_sec16(tp);
 	u64 acked = 0, losses = 0, dups = 0, dsacks = 0;
 	u64 eff_losses, wire_total, wire_lost, tcp_total, blend_n;
-	u32 active_slots = 0;
+	u32 active_slots = 0, srtt_ms, win_ms;
 	u16 raw_pm, hint_pm;
 	int i;
 
@@ -632,10 +632,11 @@ static u16 efec_effective_loss_pm(const struct efec *ca,
 				      EFEC_HINT_BLEND_SAMPLES);
 	}
 
+	srtt_ms = (tp->srtt_us >> 3) / USEC_PER_MSEC;
+	win_ms = max_t(u32, active_slots * 1000U, 1000U);
+
 	if (dsacks > dups) {
 		u64 spurious = dsacks - dups;
-		u32 srtt_ms = (tp->srtt_us >> 3) / USEC_PER_MSEC;
-		u32 win_ms = max_t(u32, active_slots * 1000U, 1000U);
 		u64 in_flight = min_t(u64, div_u64(spurious * srtt_ms, win_ms),
 				      spurious >> 1);
 		u64 total_spurious = spurious + in_flight;
@@ -645,18 +646,28 @@ static u16 efec_effective_loss_pm(const struct efec *ca,
 		eff_losses = losses;
 	}
 
-	if (tcp_is_sack(tp) && dups > 0 && dups > dsacks + 2ULL) {
-		u64 unacked_dups = dups - dsacks - 2ULL;
-		u64 inferred_drops;
+	if (tcp_is_sack(tp) && dups > 0) {
+		u64 dup_in_flight = min_t(u64,
+					  div_u64(dups * (srtt_ms + 15U), win_ms),
+					  dups >> 1);
+		u64 dup_margin = max_t(u64, 2ULL, dup_in_flight + 1ULL);
 
-		if (eff_losses == 0 && dups >= 12ULL &&
-		    (acked >= 40ULL || ca->clean_sentinels >= 6U))
-			inferred_drops = unacked_dups >> 3;           /* 0.125x */
-		else
-			inferred_drops = (unacked_dups * 3ULL) >> 2;  /* 0.75x */
+		if (dups > dsacks + dup_margin) {
+			u64 unacked_dups = dups - dsacks - dup_margin;
+			u64 inferred_drops;
 
-		wire_total = tcp_total + dups;
-		wire_lost  = eff_losses + inferred_drops;
+			if (eff_losses == 0 &&
+			    ((acked >= 40ULL && dups >= 12ULL) || ca->clean_sentinels >= 6U))
+				inferred_drops = unacked_dups >> 3;           /* 0.125x */
+			else
+				inferred_drops = (unacked_dups * 3ULL) >> 2;  /* 0.75x */
+
+			wire_total = tcp_total + dups;
+			wire_lost  = eff_losses + inferred_drops;
+		} else {
+			wire_total = acked + eff_losses;
+			wire_lost  = eff_losses;
+		}
 	} else {
 		wire_total = acked + eff_losses;
 		wire_lost  = eff_losses;
@@ -667,7 +678,7 @@ static u16 efec_effective_loss_pm(const struct efec *ca,
 
 	raw_pm = (u16)min_t(u64, div64_u64(wire_lost * 1000ULL, wire_total), 950ULL);
 
-	if (tcp_total < EFEC_MIN_LOSS_SAMPLES) {
+	if (wire_total < EFEC_MIN_LOSS_SAMPLES) {
 		if (eff_losses > 0)
 			return max_t(u16, min_t(u16, raw_pm, 450U), hint_pm);
 		if (hint_pm) {
@@ -1403,7 +1414,8 @@ static void efec_main(struct sock *sk, const struct rate_sample *rs)
 	rtx_delta = (u16)(rtx_now - ca->last_total_retrans);
 	if (rtx_delta) {
 		ca->last_total_retrans = (u16)rtx_now;
-		ca->clean_sentinels = 0;
+		if (rtx_delta > dsack_delta)
+			ca->clean_sentinels = 0;
 		rtx_delta = min_t(u32, rtx_delta, 4096U);
 	}
 
