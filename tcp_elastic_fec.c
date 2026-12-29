@@ -207,6 +207,7 @@ struct efec_hint_entry {
 	u16 synack_cnt;
 	u8  family;
 	u8  valid;
+	u8  burst_streak;
 };
 
 static struct efec_hint_entry efec_hints[EFEC_HINT_BUCKETS];
@@ -373,13 +374,16 @@ static bool efec_hint_synack_v6(const struct in6_addr *daddr,
 #endif
 #endif /* CONFIG_NETFILTER */
 
-static bool efec_hint_lookup(const struct sock *sk, u64 *bw_out, u16 *loss_out)
+static bool efec_hint_lookup(const struct sock *sk, u64 *bw_out,
+			     u16 *loss_out, u8 *burst_out)
 {
 	u8 family;
 	u32 v4, idx, age_ms;
 	u16 v6[3];
 	unsigned long flags;
 	bool hit = false;
+
+	*burst_out = 0;
 	if (!READ_ONCE(hint_enable))
 		return false;
 
@@ -396,6 +400,8 @@ static bool efec_hint_lookup(const struct sock *sk, u64 *bw_out, u16 *loss_out)
 			*loss_out = (u16)div_u64((u64)efec_hints[idx].loss_pm * weight,
 						 EFEC_HINT_TTL_MS);
 			*bw_out = div_u64(efec_hints[idx].bw_bps * weight, EFEC_HINT_TTL_MS);
+			*burst_out = (u8)div_u64((u64)efec_hints[idx].burst_streak * weight,
+						 EFEC_HINT_TTL_MS);
 			hit = true;
 		} else {
 			efec_hints[idx].valid = 0;
@@ -409,7 +415,7 @@ static bool efec_hint_lookup(const struct sock *sk, u64 *bw_out, u16 *loss_out)
 }
 
 static void efec_hint_update(const struct sock *sk, u64 bw_bps,
-			     u16 loss_pm, u16 min_rtt_ms)
+			     u16 loss_pm, u16 min_rtt_ms, u8 burst_streak)
 {
 	u8 family;
 	u32 v4, idx, now_ms;
@@ -430,6 +436,9 @@ static void efec_hint_update(const struct sock *sk, u64 bw_bps,
 	if (efec_hint_matches(e, family, v4, v6) &&
 	    efec_elapsed_ms(now_ms, e->updated_ms) < EFEC_HINT_TTL_MS) {
 		e->loss_pm = (u16)((e->loss_pm * 3U + loss_pm) >> 2);
+		e->burst_streak = (u8)((e->burst_streak * 3U + burst_streak + 1U) >> 2);
+		if (burst_streak > e->burst_streak)
+			e->burst_streak = burst_streak;
 		if (bw_bps > 0) {
 			if (e->bw_bps > 0)
 				e->bw_bps = (e->bw_bps * 3ULL + bw_bps) >> 2;
@@ -450,6 +459,7 @@ static void efec_hint_update(const struct sock *sk, u64 bw_bps,
 		e->loss_pm = loss_pm;
 		e->bw_bps = bw_bps;
 		e->min_rtt_ms = min_rtt_ms;
+		e->burst_streak = burst_streak;
 		e->synack_win_ms = now_ms;
 		e->synack_cnt = 0;
 		e->updated_ms = now_ms;
@@ -788,6 +798,7 @@ static void efec_init(struct sock *sk)
 	struct efec *ca = inet_csk_ca(sk);
 	u64 bw_hint = 0;
 	u16 loss_hint = 0;
+	u8 burst_hint = 0;
 	u16 now_ms16 = (u16)efec_now_ms();
 	u64 init_rate;
 
@@ -812,9 +823,10 @@ static void efec_init(struct sock *sk)
 
 	init_rate = efec_scale_free_init_bw(ca, tp);
 
-	if (efec_hint_lookup(sk, &bw_hint, &loss_hint)) {
+	if (efec_hint_lookup(sk, &bw_hint, &loss_hint, &burst_hint)) {
 		ca->hint_loss_pm = loss_hint;
 		ca->loss_pm = loss_hint;
+		ca->burst_loss_streak = min_t(u8, burst_hint, 7U);
 		if (bw_hint > init_rate) {
 			init_rate = bw_hint >> 1;
 			ca->btl_bw_prev64 = efec_bw_pack(init_rate >> 1);
@@ -856,7 +868,8 @@ static void efec_release(struct sock *sk)
 		u64 bw_for_hint = (ca->sparse_score < 5 && tp->delivered >= 64) ? bw : 0;
 		u16 mrtt_ms = (u16)min_t(u32, ca->min_rtt_us / USEC_PER_MSEC, U16_MAX);
 
-		efec_hint_update(sk, bw_for_hint, loss_pm, mrtt_ms);
+		efec_hint_update(sk, bw_for_hint, loss_pm, mrtt_ms,
+				 ca->burst_loss_streak);
 	}
 
 	atomic64_dec(&stat_active_flows);
@@ -1079,7 +1092,12 @@ static void efec_advance_state_machine(struct sock *sk,
 		} else {
 			ca->rtt_inflated_cnt = 0;
 		}
-
+		if (ca->burst_loss_streak > 0) {
+			if (ca->loss_pm < 20U && ca->clean_sentinels >= 4U)
+				ca->burst_loss_streak = 0;
+			else if (ca->loss_pm < 40U || ca->clean_sentinels >= 2U)
+				ca->burst_loss_streak--;
+		}
 	}
 
 	switch (ca->mode) {
@@ -1645,8 +1663,14 @@ static void efec_main(struct sock *sk, const struct rate_sample *rs)
 	rtx_delta = (u16)(rtx_now - ca->last_total_retrans);
 	if (rtx_delta) {
 		ca->last_total_retrans = (u16)rtx_now;
-		if (rtx_delta > dsack_delta)
+		if (rtx_delta > dsack_delta) {
 			ca->clean_sentinels = 0;
+			if (rtx_delta >= 4U)
+				ca->burst_loss_streak = min_t(u8, ca->burst_loss_streak + 2U, 7U);
+			else if (ca->dup_proactive_win >= 2U && ca->loss_pm >= 80U &&
+				 ca->burst_loss_streak < 7U)
+				ca->burst_loss_streak++;
+		}
 		rtx_delta = min_t(u32, rtx_delta, 4096U);
 	}
 
@@ -1676,7 +1700,8 @@ static void efec_main(struct sock *sk, const struct rate_sample *rs)
 				  efec_est_bw(ca) : 0;
 		u16 mrtt_ms = (u16)min_t(u32, ca->min_rtt_us / USEC_PER_MSEC, U16_MAX);
 
-		efec_hint_update(sk, bw_for_hint, ca->loss_pm, mrtt_ms);
+		efec_hint_update(sk, bw_for_hint, ca->loss_pm, mrtt_ms,
+				 ca->burst_loss_streak);
 		ca->hint_sync_ms = now_ms16;
 	}
 
@@ -1812,17 +1837,26 @@ static u32 efec_compute_edt_delay_us(const struct tcp_sock *tp)
 	return clamp_t(u32, target, lower, upper);
 }
 
-/* Geometric spacing: k=1 -> 0.75*dt (fast random recovery), k=2 -> 2.5*dt (wide burst survival) */
-static u64 efec_copy_offset_ns(u32 k, u32 delay_us, u32 srtt_us)
+/* Geometric spacing: k=1 -> 0.75*dt (fast random recovery), k=2 -> 2.5*dt
+ * normally, or widened adaptively up to min(srtt + 20ms, 65ms) under
+ * correlated burst blackouts so the 2nd copy bridges multi-10ms fades.
+ */
+static u64 efec_copy_offset_ns(u32 k, u32 delay_us, u32 srtt_us, u8 burst_streak)
 {
-	u32 max_span = srtt_us ? max_t(u32, min_t(u32, srtt_us / 3U, 30000U), 600U) : 25000U;
-	u32 off1 = clamp_t(u32, (delay_us * 3U) >> 2, 200U, max_t(u32, max_span >> 1, 200U));
+	u32 base_span = srtt_us ? max_t(u32, min_t(u32, srtt_us / 3U, 30000U), 600U) : 25000U;
+	u32 off1 = clamp_t(u32, (delay_us * 3U) >> 2, 200U, max_t(u32, base_span >> 1, 200U));
 	u32 off_us;
 
-	if (k == 1U)
+	if (k == 1U) {
 		off_us = off1;
-	else
-		off_us = clamp_t(u32, (delay_us * 5U) >> 1, off1 + 200U, max_span);
+	} else if (burst_streak > 0 && srtt_us >= 20000U) {
+		u32 burst_cap = min_t(u32, srtt_us + 20000U, 65000U);
+		u32 target2 = ((delay_us * 5U) >> 1) + (u32)burst_streak * 20000U;
+
+		off_us = clamp_t(u32, target2, off1 + 2000U, max(base_span, burst_cap));
+	} else {
+		off_us = clamp_t(u32, (delay_us * 5U) >> 1, off1 + 200U, base_span);
+	}
 
 	return (u64)off_us * NSEC_PER_USEC;
 }
@@ -1944,7 +1978,7 @@ static unsigned int efec_nf_out(void *priv, struct sk_buff *skb,
 			efec_reset_ct(dup);
 			efec_set_edt_ns(dup,
 					base_ns + efec_copy_offset_ns(k, syn_delay_us,
-								      (u32)hint_rtt_ms * 1000U));
+								      (u32)hint_rtt_ms * 1000U, 0));
 			state->okfn(state->net, NULL, dup);
 			atomic64_inc(&stat_synack_dups);
 		}
@@ -2020,6 +2054,8 @@ static unsigned int efec_nf_out(void *priv, struct sk_buff *skb,
 				return NF_ACCEPT;
 			copies = efec_copies_for_target(loss_pm, EFEC_EPS_CRITICAL_PM,
 							ca->guarded ? 1U : max_c);
+			if (!ca->guarded && ca->burst_loss_streak >= 2U && loss_pm >= 100U)
+				copies = max(copies, min(max_c, 2U));
 		} else if (!ca->guarded && !skb_is_gso(skb)) {
 			if (ca->dup_rtx_win >= EFEC_RTX_DUP_CAP_SEC)
 				return NF_ACCEPT;
@@ -2033,21 +2069,31 @@ static unsigned int efec_nf_out(void *priv, struct sk_buff *skb,
 		if (ca->dup_proactive_win >= EFEC_SPARSE_DUP_CAP_SEC)
 			return NF_ACCEPT;
 
-		/* 1-in-10 un-duplicated sentinel on steady sparse flows to calibrate
-		 * true forward loss under asymmetric reverse-only ACK drops (skip on
-		 * early handshake/short flows where every packet is latency-critical).
+		/* Un-duplicated sentinel on steady sparse flows to calibrate true
+		 * forward loss under asymmetric reverse-only ACK drops: 1-in-10
+		 * normally (fast phantom-loss break), backed off to 1-in-32 while
+		 * correlated burst blackouts are actively observed (clean_sentinels == 0)
+		 * so tail latency stays protected without delaying reverse-ACK healing.
 		 */
-		if (!is_early && !th->fin && ((++ca->sentinel_seq) % 10U == 0U)) {
-			if (ca->clean_sentinels < U8_MAX)
-				ca->clean_sentinels++;
-			return NF_ACCEPT;
+		{
+			u8 sentinel_mod = (ca->burst_loss_streak >= 2U &&
+					   ca->clean_sentinels == 0U) ? 32U : 10U;
+
+			if (!is_early && !th->fin && ((++ca->sentinel_seq) % sentinel_mod == 0U)) {
+				if (ca->clean_sentinels < U8_MAX)
+					ca->clean_sentinels++;
+				return NF_ACCEPT;
+			}
 		}
 
-		if (is_thin || is_early)
+		if (is_thin || is_early) {
 			copies = efec_copies_for_target(loss_pm, EFEC_EPS_CRITICAL_PM,
 							ca->guarded ? 1U : max_c);
-		else if (is_sparse || (is_tail && !ca->guarded))
+			if (!ca->guarded && ca->burst_loss_streak >= 2U && loss_pm >= 100U)
+				copies = max(copies, min(max_c, 2U));
+		} else if (is_sparse || (is_tail && !ca->guarded)) {
 			copies = efec_copies_for_target(loss_pm, EFEC_EPS_TAIL_PM, 1U);
+		}
 	}
 
 do_dup:
@@ -2073,7 +2119,8 @@ do_dup:
 		}
 		efec_reset_ct(dup);
 		efec_set_edt_ns(dup,
-				base_ns + efec_copy_offset_ns(k, delay_us, srtt_us));
+				base_ns + efec_copy_offset_ns(k, delay_us, srtt_us,
+							      ca->burst_loss_streak));
 		state->okfn(state->net, NULL, dup);
 
 		efec_account_pkts(ca, efec_sock_sec16(tp), 0, 0, 1, 0);
