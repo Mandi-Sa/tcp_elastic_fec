@@ -952,6 +952,19 @@ static void efec_update_bw(struct efec *ca, const struct tcp_sock *tp,
 	if (rs->is_app_limited && dr64 < ca->btl_bw64)
 		return;
 
+	/* Under high loss (>= 15%) in steady CRUISE, SACK-hole closures produce
+	 * transient single-ACK dr spikes above the paced goodput rate. Do not
+	 * let CRUISE ratchet btl_bw upward above the current estimate (real
+	 * headroom growth is discovered cleanly across multi-RTT EFEC_PROBE),
+	 * preventing R = C/(1-p) runaway on soft-QoS / lossy policed links.
+	 */
+	if (ca->mode == EFEC_CRUISE && ca->loss_pm >= 150U && ca->btl_bw64) {
+		u32 cur_max64 = max(ca->btl_bw64, ca->btl_bw_prev64);
+
+		if (dr64 > cur_max64)
+			dr64 = cur_max64;
+	}
+
 	/* RTT-scaled 2-epoch windowed max filter (16 RTTs, 1s..5s) */
 	epoch_ms = clamp_t(u32, (ca->min_rtt_us / USEC_PER_MSEC) * 16U,
 			   1000U, 5000U);
@@ -1284,13 +1297,26 @@ static void efec_advance_state_machine(struct sock *sk,
 			break;
 		}
 
-		/* Mid-flow sudden capacity collapse detection (scale-invariant) */
-		if (round_done && !rs->is_app_limited && cur_bw_sample > 0 && est_bw > 0) {
+		/* Mid-flow sudden capacity collapse detection (scale-invariant).
+		 * Ignore TCP_CA_Loss (post-RTO 1-pkt recovery produces artificially
+		 * tiny dr) and tiny flights (< 4 pkts). Once exogenous wire loss
+		 * is verified, require a genuine >55% delivery cliff before
+		 * re-entering EFEC_GUARD.
+		 */
+		if (round_done && !rs->is_app_limited && cur_bw_sample > 0 && est_bw > 0 &&
+		    inet_csk(sk)->icsk_ca_state != TCP_CA_Loss &&
+		    max(tp->packets_out, rs->prior_in_flight) >= 4U) {
 			u32 sudden_dp = max_t(u32, (1000U - ca->probe_base_loss_pm) / 5U, 80U);
+			u32 runaway_dp = max_t(u32, (1000U - ca->probe_base_loss_pm) / 3U, 180U);
+			u64 drop_pct = ca->policer_verified ? 45ULL : 65ULL;
+			bool cliff = cur_bw_sample < div_u64(est_bw * drop_pct, 100ULL) &&
+				     ca->loss_pm >= ca->probe_base_loss_pm + sudden_dp;
+			bool runaway = ca->policer_verified &&
+				       cur_bw_sample < div_u64(est_bw * 85ULL, 100ULL) &&
+				       ca->loss_pm >= ca->probe_base_loss_pm + runaway_dp;
 
 			if ((tp->reord_seen <= 8U || ca->loss_pm >= 350U) &&
-			    cur_bw_sample < div_u64(est_bw * 65ULL, 100ULL) &&
-			    ca->loss_pm >= ca->probe_base_loss_pm + sudden_dp) {
+			    (cliff || runaway)) {
 				ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
 				if (ca->backfire_streak >= 2) {
 					ca->policer_verified = 0;
@@ -1417,7 +1443,7 @@ static void efec_advance_state_machine(struct sock *sk,
 			ca->guarded = 0;
 			ca->btl_bw_prev64 = p64;
 			if (ratio_pm >= 1160U && !rs->is_app_limited && !was_policed) {
-				if (ca->probe_gain_streak < 2U)
+				if (ca->loss_pm < 150U && ca->probe_gain_streak < 2U)
 					ca->probe_gain_streak++;
 				ca->probe_base_bw64 = p64;
 				ca->probe_base_loss_pm = ca->loss_pm;
@@ -1434,10 +1460,19 @@ static void efec_advance_state_machine(struct sock *sk,
 			break;
 		}
 
-		/* Case 2: Shallow-buffer policer backfire (requires real loss >= 3%) */
+		/* Case 2: Shallow-buffer policer backfire.
+		 * Once exogenous wire loss is verified (policer_verified == 1),
+		 * normal high-loss variance during a 1.25x probe settles back via
+		 * Case 3 (DRAIN) instead of thrashing EFEC_GUARD; require a real
+		 * delivery collapse (< 75%) paired with a large excess-loss jump.
+		 */
 		if (ca->loss_pm >= 30U &&
 		    (tp->reord_seen <= 8U || ca->loss_pm >= 300U) &&
-		    (loss_spiked || (probe_bw > 0 && ratio_pm < 900U))) {
+		    ((ca->policer_verified && ca->probe_base_loss_pm >= 100U) ?
+		     (probe_bw > 0 && ratio_pm < 750U &&
+		      ca->loss_pm >= ca->probe_base_loss_pm +
+		      max_t(u32, (1000U - ca->probe_base_loss_pm) / 5U, 100U)) :
+		     (loss_spiked || (probe_bw > 0 && ratio_pm < 900U)))) {
 			u64 post_bw = probe_bw ? probe_bw : cur_bw_sample;
 			u64 floor_bw = div_u64(probe_base_bw * 75ULL, 100ULL);
 			u64 safe_bw = post_bw ?
@@ -1449,6 +1484,31 @@ static void efec_advance_state_machine(struct sock *sk,
 			atomic64_inc(&stat_backfires);
 			efec_enter_guard(ca, safe_bw, 0U, safe_bw, ca->loss_pm,
 					 0U, now_ms16);
+			break;
+		}
+
+		/* Soft-QoS probe overshoot dampener on verified exogenous-loss paths:
+		 * If probing +25% yielded no goodput gain (ratio_pm < 1050) while loss
+		 * surged above baseline wire loss, the excess loss is policer drop on
+		 * top of baseline wire loss. Flush overshoot slots back to baseline
+		 * loss (breaking R = C/(1-p) runaway) and back off probe cadence via
+		 * backfire_streak, without triggering EFEC_GUARD or crushing goodput.
+		 */
+		if (ca->policer_verified && ca->probe_base_loss_pm >= 100U &&
+		    ratio_pm < 1050U &&
+		    ca->loss_pm >= ca->probe_base_loss_pm +
+		    max_t(u32, (1000U - ca->probe_base_loss_pm) / 6U, 60U)) {
+			u64 safe = (probe_bw > 0) ? min(probe_base_bw, probe_bw) : probe_base_bw;
+
+			ca->btl_bw64 = efec_bw_pack(safe);
+			ca->btl_bw_prev64 = ca->btl_bw64;
+			memset(ca->slots, 0, sizeof(ca->slots));
+			ca->loss_pm = ca->probe_base_loss_pm;
+			ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
+			ca->probe_gain_streak = 0;
+			ca->guarded = 0;
+			ca->mode = EFEC_DRAIN;
+			ca->state_ts_ms = now_ms16;
 			break;
 		}
 
