@@ -20,7 +20,7 @@
  *     - Smooth ECN-CE reaction (zero-loss AQM compatibility) and standing-queue
  *       + true-loss competitive yield for CUBIC/BBR coexistence.
  *  3. Continuous Queueing-Residence CWND & Burst-Loss TSO Sizing:
- *     - CWND gain scales continuously as clamp(2.0 + 0.5*p/(1-p), 2.0, 4.5).
+ *     - CWND gain scales continuously as clamp(2.0 + 0.5*p/(1-p), 2.0, 3.5).
  *     - TSO burst capping bounds expected burst drop N*p <= 0.3.
  *  4. Closed-Form Binomial Repetition-FEC + Non-Uniform Geometric EDT Spacing:
  *     - Solves minimal r in {0,1,2} such that p^(1+r) <= eps for latency-critical
@@ -727,10 +727,19 @@ static inline u32 efec_rtt_us(const struct efec *ca,
 			      const struct tcp_sock *tp)
 {
 	u32 srtt = tp->srtt_us >> 3;
+	u32 mdev = tp->mdev_us >> 2;
 	u32 mrtt = ca->min_rtt_us ? ca->min_rtt_us : tcp_min_rtt(tp);
 
-	if (mrtt && mrtt != ~0U && srtt)
-		return min_t(u32, srtt, mrtt * 2U);
+	if (mrtt && mrtt != ~0U && srtt) {
+		/* Bound effective RTT to propagation floor plus genuine per-ACK
+		 * jitter (2*mdev) so steady standing queues (where mdev decays)
+		 * stay pinned near BBR's 2.5*BDP_min envelope, while bimodal
+		 * ECMP and high-jitter unqueued paths preserve physical BDP.
+		 */
+		u32 cap = mrtt + max(mrtt >> 1, mdev * 2U);
+
+		return min_t(u32, srtt, cap);
+	}
 	if (srtt)
 		return srtt;
 	if (mrtt && mrtt != ~0U)
@@ -858,6 +867,8 @@ static void efec_update_min_rtt(struct efec *ca, const struct tcp_sock *tp,
 {
 	u32 srtt = tp->srtt_us >> 3;
 	u32 sample_rtt = 0;
+	u16 rtt_ms;
+	u32 elapsed_ms;
 
 	if (rs->rtt_us > 0)
 		sample_rtt = (u32)min_t(long, rs->rtt_us, (long)U32_MAX);
@@ -867,14 +878,23 @@ static void efec_update_min_rtt(struct efec *ca, const struct tcp_sock *tp,
 	if (!sample_rtt)
 		return;
 
-	if (tp->reord_seen > 8U && srtt && sample_rtt < div_u64((u64)srtt * 65ULL, 100ULL))
-		return;
+	rtt_ms = (u16)min_t(u32, sample_rtt / USEC_PER_MSEC, U16_MAX);
+	if (rtt_ms > 0 && (!ca->round_min_rtt_ms || rtt_ms < ca->round_min_rtt_ms))
+		ca->round_min_rtt_ms = rtt_ms;
 
+	elapsed_ms = efec_elapsed_ms16(now_ms16, ca->min_rtt_ts_ms);
 	if (!ca->min_rtt_us || sample_rtt <= ca->min_rtt_us) {
 		ca->min_rtt_us = sample_rtt;
 		ca->min_rtt_ts_ms = now_ms16;
-	} else if (efec_elapsed_ms16(now_ms16, ca->min_rtt_ts_ms) >= EFEC_MIN_RTT_WIN_MS) {
-		ca->min_rtt_us = sample_rtt;
+	} else if (elapsed_ms >= EFEC_MIN_RTT_WIN_MS &&
+		   ((ca->mode == EFEC_DRAIN && tp->packets_out <= tp->snd_cwnd) ||
+		    elapsed_ms >= EFEC_MIN_RTT_WIN_MS + 1500U)) {
+		u32 reanchor_us = sample_rtt;
+
+		if (ca->round_min_rtt_ms > 0)
+			reanchor_us = min_t(u32, reanchor_us,
+					    (u32)ca->round_min_rtt_ms * USEC_PER_MSEC);
+		ca->min_rtt_us = reanchor_us;
 		ca->min_rtt_ts_ms = now_ms16;
 	}
 }
@@ -1033,6 +1053,7 @@ static void efec_advance_state_machine(struct sock *sk,
 	u64 cur_bw_sample = round_bw ? round_bw : dr;
 	u64 probe_base_bw = efec_bw_unpack(ca->probe_base_bw64);
 	u32 mrtt_ms = max_t(u32, ca->min_rtt_us / USEC_PER_MSEC, 2U);
+	u32 srtt_ms = max_t(u32, (tp->srtt_us >> 3) / USEC_PER_MSEC, mrtt_ms);
 	u32 mss = max_t(u32, tp->mss_cache, 536U);
 	u64 bdp_pkts = div_u64(mul_u64_u32_div(est_bw,
 					       efec_rtt_us(ca, tp),
@@ -1155,10 +1176,16 @@ static void efec_advance_state_machine(struct sock *sk,
 	}
 
 	case EFEC_DRAIN: {
+		bool min_rtt_probe = efec_elapsed_ms16(now_ms16, ca->min_rtt_ts_ms) >=
+				     (EFEC_MIN_RTT_WIN_MS - 600U);
+		u32 drain_max_ms = min_rtt_probe ?
+				   clamp_t(u32, max(srtt_ms * 3U, 300U), 300U, 800U) :
+				   clamp_t(u32, mrtt_ms * 3U, 80U, 250U);
 		bool drain_timeout = efec_elapsed_ms16(now_ms16, ca->state_ts_ms) >=
-				     max(mrtt_ms * 3U, 80U);
+				     drain_max_ms;
 
-		if ((!efec_rtt_is_inflated(ca, tp) && ca->ce_pct < 5U &&
+		if ((!min_rtt_probe && !efec_rtt_is_inflated(ca, tp) &&
+		     ca->rtt_inflated_cnt == 0 && ca->ce_pct < 5U &&
 		     tp->packets_out <= max_t(u64, bdp_pkts, 8ULL)) ||
 		    drain_timeout) {
 			ca->guarded = 0;
@@ -1170,7 +1197,20 @@ static void efec_advance_state_machine(struct sock *sk,
 	}
 
 	case EFEC_CRUISE: {
-		u32 probe_interval_ms;
+		u32 probe_interval_ms, jitter;
+
+		/* Periodic queue drain just before 10s min_rtt re-anchor so min_rtt
+		 * does not drift upward onto a standing queue.
+		 */
+		if (round_done && !rs->is_app_limited && est_bw > 0 &&
+		    efec_elapsed_ms16(now_ms16, ca->min_rtt_ts_ms) >=
+		    (EFEC_MIN_RTT_WIN_MS - 500U) &&
+		    srtt_ms > mrtt_ms + 15U) {
+			ca->guarded = 0;
+			ca->mode = EFEC_DRAIN;
+			ca->state_ts_ms = now_ms16;
+			break;
+		}
 
 		/* Deep-buffer standing queue or ECN AQM marking -> drain & competitive yield.
 		 * Uses D-SACK-cleaned ca->loss_pm; cuts btl_bw ONLY on confirmed tail-drop
@@ -1239,6 +1279,9 @@ static void efec_advance_state_machine(struct sock *sk,
 		}
 
 		probe_interval_ms = clamp_t(u32, mrtt_ms * 16U, 500U, 3500U);
+		/* Per-flow pseudo-random jitter (0.75x..1.19x) prevents multi-flow lockstep */
+		jitter = jhash_1word(tp->write_seq ^ (u32)(unsigned long)sk, 0x9e3779b9U) & 7U;
+		probe_interval_ms = (probe_interval_ms * (6U + jitter)) >> 3;
 		if (ca->backfire_streak)
 			probe_interval_ms = min_t(u32,
 						  probe_interval_ms << min_t(u8, ca->backfire_streak, 4),
@@ -1344,6 +1387,8 @@ static void efec_advance_state_machine(struct sock *sk,
 			ca->guarded = 0;
 			ca->btl_bw_prev64 = p64;
 			if (ratio_pm >= 1160U && !rs->is_app_limited && !was_policed) {
+				if (ca->probe_gain_streak < 2U)
+					ca->probe_gain_streak++;
 				ca->probe_base_bw64 = p64;
 				ca->probe_base_loss_pm = ca->loss_pm;
 				ca->btl_bw64 = 0;
@@ -1351,7 +1396,8 @@ static void efec_advance_state_machine(struct sock *sk,
 				ca->state_ts_ms = now_ms16;
 				atomic64_inc(&stat_probe_ups);
 			} else {
-				ca->mode = EFEC_CRUISE;
+				ca->probe_gain_streak = 0;
+				ca->mode = EFEC_DRAIN;
 				ca->state_ts_ms = now_ms16;
 				ca->probe_base_loss_pm = ca->loss_pm;
 			}
@@ -1377,11 +1423,12 @@ static void efec_advance_state_machine(struct sock *sk,
 			break;
 		}
 
-		/* Case 3: Steady bottleneck */
+		/* Case 3: Steady bottleneck -> brief DRAIN to shed probe queue (BBRv3 style) */
 		ca->btl_bw64 = efec_bw_pack(max(probe_bw, probe_base_bw));
 		ca->btl_bw_prev64 = ca->btl_bw64;
+		ca->probe_gain_streak = 0;
 		ca->guarded = 0;
-		ca->mode = EFEC_CRUISE;
+		ca->mode = EFEC_DRAIN;
 		ca->state_ts_ms = now_ms16;
 		ca->probe_base_loss_pm = ca->loss_pm;
 		break;
@@ -1451,8 +1498,9 @@ static void efec_advance_state_machine(struct sock *sk,
 	}
 }
 
-/* Model 4: Continuous Queueing-Residence CWND Gain + ECN-proportional Pacing */
-static void efec_compute_pacing_and_cwnd(struct sock *sk)
+/* Model 4: Continuous Queueing-Residence CWND Gain + ACK-Clocked Packet Conservation */
+static void efec_compute_pacing_and_cwnd(struct sock *sk,
+					 const struct rate_sample *rs)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct efec *ca = inet_csk_ca(sk);
@@ -1462,7 +1510,7 @@ static void efec_compute_pacing_and_cwnd(struct sock *sk)
 	u32 ack_rate_pm;
 	u32 pacing_gain_pm;
 	u32 cwnd_gain;
-	u64 base_bw, rate, cwnd_bytes, cwnd;
+	u64 base_bw, wire_bw, rate, cwnd_bytes, cwnd;
 	u32 mss = max_t(u32, tp->mss_cache, 1U);
 	u32 rtt_us = efec_rtt_us(ca, tp);
 	u32 min_cwnd, max_cwnd, target_cwnd;
@@ -1470,25 +1518,35 @@ static void efec_compute_pacing_and_cwnd(struct sock *sk)
 	switch (ca->mode) {
 	case EFEC_STARTUP:
 		pacing_gain_pm = 2000U;
-		min_ack_pm = max_t(u32, min_ack_pm, 500U);
+		min_ack_pm = max_t(u32, min_ack_pm, 600U);
 		cwnd_gain = clamp_t(u32,
-				    15U + (eff_loss_pm * 5U) / max_t(u32, 1000U - eff_loss_pm, 250U),
-				    15U, 25U);
+				    22U + (eff_loss_pm * 5U) / max_t(u32, 1000U - eff_loss_pm, 250U),
+				    22U, 32U);
 		base_bw = max(est_bw, efec_scale_free_init_bw(ca, tp));
 		break;
 
-	case EFEC_DRAIN:
-		pacing_gain_pm = 750U;
-		cwnd_gain = (ca->rtt_inflated_cnt >= 2U) ? 12U : 16U;
+	case EFEC_DRAIN: {
+		u16 now_ms16 = (u16)efec_now_ms();
+		bool min_rtt_probe = efec_elapsed_ms16(now_ms16, ca->min_rtt_ts_ms) >=
+				     (EFEC_MIN_RTT_WIN_MS - 600U);
+
+		pacing_gain_pm = min_rtt_probe ? 600U : 750U;
+		/* BBRv3-style ProbeRTT drain (0.5x BDP) just before 10s min_rtt
+		 * re-anchor empties any standing queue so min_rtt never drifts
+		 * upward onto bufferbloat; normal drains target 1.0x BDP.
+		 */
+		cwnd_gain = min_rtt_probe ? 5U : 15U;
 		base_bw = max_t(u64, est_bw, EFEC_MIN_PACING_RATE);
 		eff_loss_pm = 0U;
 		break;
+	}
 
 	case EFEC_PROBE:
-		pacing_gain_pm = 1250U;
+		pacing_gain_pm = 1250U + (u32)ca->probe_gain_streak * 250U;
 		cwnd_gain = clamp_t(u32,
-				    22U + (eff_loss_pm * 5U) / max_t(u32, 1000U - eff_loss_pm, 200U),
-				    22U, 45U);
+				    22U + (u32)ca->probe_gain_streak * 3U +
+				    (eff_loss_pm * 5U) / max_t(u32, 1000U - eff_loss_pm, 200U),
+				    22U, 38U);
 		base_bw = max_t(u64, max(efec_bw_unpack(ca->probe_base_bw64), est_bw),
 				EFEC_MIN_PACING_RATE);
 		break;
@@ -1503,6 +1561,12 @@ static void efec_compute_pacing_and_cwnd(struct sock *sk)
 
 	case EFEC_CRUISE:
 	default:
+		/* Smooth ECN-proportional pacing trim (1.00x -> 0.85x under ECN).
+		 * On an experimentally identified clean drop-policer
+		 * (backfire_streak >= 2 and exogenous loss not verified), hold
+		 * 0.98x headroom with zero loss amplification to prevent
+		 * positive-feedback cliff creep.
+		 */
 		if (ca->ce_pct >= 3U) {
 			pacing_gain_pm = max_t(u32, 1000U - (u32)ca->ce_pct * 5U, 850U);
 		} else if (ca->backfire_streak >= 2U && !ca->policer_verified) {
@@ -1511,11 +1575,12 @@ static void efec_compute_pacing_and_cwnd(struct sock *sk)
 		} else {
 			pacing_gain_pm = 1000U;
 		}
-		if (efec_rtt_is_inflated(ca, tp) || ca->ce_pct >= 5U)
+		if (efec_rtt_is_inflated(ca, tp) || ca->rtt_inflated_cnt > 0 ||
+		    ca->ce_pct >= 5U)
 			eff_loss_pm = 0U;
 		cwnd_gain = clamp_t(u32,
 				    20U + (eff_loss_pm * 5U) / max_t(u32, 1000U - eff_loss_pm, 150U),
-				    20U, 45U);
+				    20U, 35U);
 		base_bw = max_t(u64, est_bw, EFEC_MIN_PACING_RATE);
 		break;
 	}
@@ -1523,17 +1588,33 @@ static void efec_compute_pacing_and_cwnd(struct sock *sk)
 	ack_rate_pm = clamp_t(u32, 1000U - min_t(u32, eff_loss_pm, 950U),
 			      min_ack_pm, 1000U);
 
-	rate = mul_u64_u32_div(base_bw, pacing_gain_pm, ack_rate_pm);
-	rate = efec_apply_rate_cap(sk, rate);
+	wire_bw = efec_apply_rate_cap(sk, mul_u64_u32_div(base_bw, 1000U, ack_rate_pm));
+	rate = efec_apply_rate_cap(sk, mul_u64_u32_div(base_bw, pacing_gain_pm, ack_rate_pm));
 
-	cwnd_bytes = mul_u64_u32_div(rate, rtt_us, USEC_PER_SEC);
+	/* Size CWND from wire_bw (without double-counting pacing_gain) */
+	cwnd_bytes = mul_u64_u32_div(wire_bw, rtt_us, USEC_PER_SEC);
 	cwnd = mul_u64_u32_div(cwnd_bytes, cwnd_gain, mss * 10U);
 
 	min_cwnd = (eff_loss_pm >= 100U) ? 10U : 4U;
 	max_cwnd = min_t(u32, tp->snd_cwnd_clamp, INT_MAX);
 	target_cwnd = (u32)clamp_t(u64, cwnd, min_cwnd, max_cwnd);
 
-	tp->snd_cwnd = max_t(u32, target_cwnd, 1U);
+	/* ACK-clocked packet conservation during initial cold-start window
+	 * (delivered < 32): prevents short hint-seeded flows from teleporting
+	 * CWND on packet 1..10, while allowing lossy high-BDP flows (e.g.
+	 * satellite links) to restore measured target CWND immediately after RTO.
+	 */
+	if (tp->delivered < 32U && target_cwnd > tp->snd_cwnd) {
+		u32 acked = (rs->acked_sacked > 0) ? (u32)rs->acked_sacked : 1U;
+		u32 step = max_t(u32,
+				 (u32)mul_u64_u32_div(acked, 1000U, ack_rate_pm),
+				 1U);
+
+		target_cwnd = min_t(u32, target_cwnd,
+				    efec_sat_add32(tp->snd_cwnd, step));
+	}
+
+	tp->snd_cwnd = max_t(u32, target_cwnd, min_cwnd);
 	efec_write_pacing_rate(sk, rate);
 }
 
@@ -1603,7 +1684,7 @@ static void efec_main(struct sock *sk, const struct rate_sample *rs)
 		return;
 
 	efec_advance_state_machine(sk, rs, dr, now_ms16);
-	efec_compute_pacing_and_cwnd(sk);
+	efec_compute_pacing_and_cwnd(sk, rs);
 }
 
 /* Model 5: Continuous expected burst-loss TSO sizing (N * p <= 0.3) */
