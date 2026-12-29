@@ -522,7 +522,8 @@ struct efec {
 	u8  probe_rounds:4,        /* 0..15 rounds in PROBE/GUARD */
 	    sparse_score:4;        /* 0..10 interactive/sparse hysteresis */
 	u8  burst_loss_streak:3,   /* 0..7 correlated burst-loss horizon level */
-	    _rsvd:5;               /* reserved RX-only flags */
+	    guard_steps:2,         /* 0..2 bounded system-ID step-downs in GUARD */
+	    _rsvd:3;               /* reserved flags */
 
 	struct efec_slot slots[EFEC_LOSS_SLOTS]; /* 36 bytes -> total 104 bytes */
 };
@@ -1031,18 +1032,22 @@ static bool efec_rtt_is_inflated(const struct efec *ca,
 }
 
 static void efec_enter_guard(struct efec *ca, u64 safe_bw,
-			     u16 base_loss_pm, u16 now_ms16)
+			     u16 base_loss_pm, u64 pre_bw,
+			     u16 pre_loss_pm, u8 step, u16 now_ms16)
 {
-	u32 clamped64 = efec_bw_pack(max_t(u64, safe_bw, EFEC_MIN_PACING_RATE));
+	u64 clamped = max_t(u64, safe_bw, EFEC_MIN_PACING_RATE);
+	u32 clamped64 = efec_bw_pack(clamped);
 
 	ca->mode = EFEC_GUARD;
 	ca->guarded = 1;
 	ca->probe_rounds = 0;
 	ca->probe_gain_streak = 0;
+	ca->guard_steps = min_t(u8, step, 2U);
 	ca->state_ts_ms = now_ms16;
 	ca->btl_bw64 = clamped64;
 	ca->btl_bw_prev64 = clamped64;
-	ca->probe_base_bw64 = clamped64;
+	ca->probe_base_bw64 = efec_bw_pack(max(pre_bw, clamped));
+	ca->probe_base_loss_pm = pre_loss_pm;
 	ca->bw_epoch_ms = now_ms16;
 	/* Flush policer-overshoot loss slots so GUARD measures clean wire loss
 	 * at the guarded safe_bw rate rather than re-triggering R = C/(1-p).
@@ -1050,7 +1055,8 @@ static void efec_enter_guard(struct efec *ca, u64 safe_bw,
 	memset(ca->slots, 0, sizeof(ca->slots));
 	ca->loss_pm = base_loss_pm;
 	ca->guard_base_loss_pct = (u8)min_t(u16, base_loss_pm / 10U, 65U);
-	atomic64_inc(&stat_guarded_events);
+	if (step == 0U)
+		atomic64_inc(&stat_guarded_events);
 }
 
 /* Model 3: Effective-Window Startup, ECN/Queue Coexistence Yield & Policer Elasticity */
@@ -1140,11 +1146,12 @@ static void efec_advance_state_machine(struct sock *sk,
 		    (tp->reord_seen <= 8U || ca->loss_pm >= 450U) &&
 		    cur_bw_sample < div_u64(est_bw * 60ULL, 100ULL) &&
 		    ca->loss_pm >= ca->probe_base_loss_pm + 300U) {
-			u64 safe = dr ? min(cur_bw_sample, dr) : cur_bw_sample;
+			u64 safe = cur_bw_sample;
 
 			ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
 			atomic64_inc(&stat_backfires);
-			efec_enter_guard(ca, safe, 0U, now_ms16);
+			efec_enter_guard(ca, safe, 0U, safe, ca->loss_pm,
+					 0U, now_ms16);
 			ca->startup_full_cnt = 0;
 			break;
 		}
@@ -1178,7 +1185,9 @@ static void efec_advance_state_machine(struct sock *sk,
 						   min(est_bw, cur_bw_sample) : est_bw;
 
 					atomic64_inc(&stat_backfires);
-					efec_enter_guard(ca, safe, 0U, now_ms16);
+					efec_enter_guard(ca, safe, 0U, safe,
+							 ca->loss_pm, 0U,
+							 now_ms16);
 					ca->startup_full_cnt = 0;
 					break;
 				}
@@ -1270,8 +1279,8 @@ static void efec_advance_state_machine(struct sock *sk,
 		if (round_done && !rs->is_app_limited && !ca->policer_verified &&
 		    ca->loss_pm >= 300U && tp->delivered >= 64 && cur_bw_sample > 0 &&
 		    (tp->reord_seen <= 8U || ca->loss_pm >= 450U)) {
-			ca->probe_base_bw64 = efec_bw_pack(est_bw);
-			efec_enter_guard(ca, min(est_bw, cur_bw_sample), 0U, now_ms16);
+			efec_enter_guard(ca, min(est_bw, cur_bw_sample), 0U,
+					 est_bw, ca->loss_pm, 0U, now_ms16);
 			break;
 		}
 
@@ -1286,7 +1295,9 @@ static void efec_advance_state_machine(struct sock *sk,
 				if (ca->backfire_streak >= 2) {
 					ca->policer_verified = 0;
 					atomic64_inc(&stat_backfires);
-					efec_enter_guard(ca, cur_bw_sample, 0U, now_ms16);
+					efec_enter_guard(ca, cur_bw_sample, 0U,
+							 cur_bw_sample, ca->loss_pm,
+							 0U, now_ms16);
 					break;
 				}
 			} else if (ca->loss_pm < ca->probe_base_loss_pm + 50U &&
@@ -1369,7 +1380,7 @@ static void efec_advance_state_machine(struct sock *sk,
 		if (ca->probe_rounds >= 1U && ca->probe_base_loss_pm < 20U &&
 		    (tp->reord_seen <= 8U || ca->loss_pm >= 350U) &&
 		    ca->loss_pm >= 120U) {
-			u64 post_bw = dr ? min(cur_bw_sample ? cur_bw_sample : dr, dr) :
+			u64 post_bw = cur_bw_sample ? cur_bw_sample :
 				      efec_bw_unpack(ca->btl_bw64);
 			u64 floor_bw = div_u64(probe_base_bw * 75ULL, 100ULL);
 			u64 safe_bw = post_bw ?
@@ -1379,7 +1390,8 @@ static void efec_advance_state_machine(struct sock *sk,
 			ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
 			ca->policer_verified = 0;
 			atomic64_inc(&stat_backfires);
-			efec_enter_guard(ca, safe_bw, 0U, now_ms16);
+			efec_enter_guard(ca, safe_bw, 0U, safe_bw, ca->loss_pm,
+					 0U, now_ms16);
 			break;
 		}
 
@@ -1426,7 +1438,7 @@ static void efec_advance_state_machine(struct sock *sk,
 		if (ca->loss_pm >= 30U &&
 		    (tp->reord_seen <= 8U || ca->loss_pm >= 300U) &&
 		    (loss_spiked || (probe_bw > 0 && ratio_pm < 900U))) {
-			u64 post_bw = dr ? min(probe_bw ? probe_bw : dr, dr) : probe_bw;
+			u64 post_bw = probe_bw ? probe_bw : cur_bw_sample;
 			u64 floor_bw = div_u64(probe_base_bw * 75ULL, 100ULL);
 			u64 safe_bw = post_bw ?
 				      min(probe_base_bw, max(post_bw, floor_bw)) :
@@ -1435,9 +1447,8 @@ static void efec_advance_state_machine(struct sock *sk,
 			ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
 			ca->policer_verified = 0;
 			atomic64_inc(&stat_backfires);
-			efec_enter_guard(ca, safe_bw,
-					 min_t(u16, ca->probe_base_loss_pm, 250U),
-					 now_ms16);
+			efec_enter_guard(ca, safe_bw, 0U, safe_bw, ca->loss_pm,
+					 0U, now_ms16);
 			break;
 		}
 
@@ -1470,38 +1481,73 @@ static void efec_advance_state_machine(struct sock *sk,
 
 		if (ca->probe_rounds >= 6U &&
 		    efec_elapsed_ms16(now_ms16, ca->state_ts_ms) >= hold_ms) {
-			/* If loss STILL exceeds 55% even after draining at 0.90*safe_bw,
-			 * safe_bw itself was above the policer -> step down further.
+			bool loss_dropped = ca->probe_base_loss_pm > ca->loss_pm + 100U;
+			bool already_cut = est_bw < div_u64(probe_base_bw * 80ULL, 100ULL);
+
+			/* Bounded 2-point active system ID (dp/dR test):
+			 * Never declare dp/dR = 0 (exogenous wire loss) from a single
+			 * operating rate; require either an initial >= 20% rate cut
+			 * (already_cut) or one diagnostic step-down (guard_steps >= 1)
+			 * where loss stays >= 15% without dropping > 10%. If lowering
+			 * rate DID cut loss by > 10% (still on a policer slope), step
+			 * down once more (hard cap guard_steps < 2 prevents spiraling).
+			 * Always use round peak delivery rate (cur_bw_sample), never a
+			 * single-ACK post-burst glitch, to avoid collapsing to 131 Kbps.
 			 */
-			if (ca->guard_base_loss_pct == 0 && ca->loss_pm > 550U) {
-				u64 post_bw = dr ? min(cur_bw_sample ? cur_bw_sample : dr, dr) :
-					      cur_bw_sample;
-				u64 lower = post_bw ?
-					    min(post_bw, div_u64(est_bw * 75ULL, 100ULL)) :
+			if (ca->guard_base_loss_pct == 0 && ca->loss_pm >= 150U &&
+			    ca->guard_steps < 2U &&
+			    (loss_dropped ||
+			     (ca->guard_steps == 0U && !already_cut))) {
+				u64 lower = cur_bw_sample ?
+					    min(cur_bw_sample,
+						div_u64(est_bw * 75ULL, 100ULL)) :
 					    div_u64(est_bw * 75ULL, 100ULL);
 
-				efec_enter_guard(ca, lower, 0U, now_ms16);
+				efec_enter_guard(ca, lower, 0U, est_bw, ca->loss_pm,
+						 ca->guard_steps + 1U, now_ms16);
 				break;
 			}
 			/* Active system identification outcome:
-			 * If loss stayed in [15%, 55%] at 0.90*safe_bw with 0%
-			 * amplification after full drain, loss is exogenous wire loss.
-			 * Otherwise loss collapsed -> confirmed policer; back off probe timer.
+			 * Only confirm rate-invariant exogenous wire loss when
+			 * loss persisted (>= 15%) WITHOUT dropping > 10% across
+			 * two distinct rates (dp/dR ~ 0). Never set policer_verified
+			 * while loss is still actively dropping (loss_dropped == true),
+			 * so steep multi-step policer cliffs (e.g. 100M->10M) always
+			 * converge cleanly to 0% policer loss.
 			 */
-			if (ca->guard_base_loss_pct == 0 && ca->loss_pm >= 150U) {
+			if (ca->guard_base_loss_pct == 0 && ca->loss_pm >= 150U &&
+			    !loss_dropped) {
 				ca->policer_verified = 1;
-				ca->backfire_streak = 0;
-				if (tp->delivered < 256U) {
+				/* If step 0->1 saw a real policer slope (guard_steps >= 2),
+				 * keep probe-interval backoff (backfire_streak >= 2) so
+				 * soft-QoS paths do not immediately re-probe into the cliff;
+				 * pure flat wire loss (guard_steps <= 1) clears streak to 0.
+				 */
+				if (ca->guard_steps >= 2U)
+					ca->backfire_streak = max_t(u8, ca->backfire_streak, 2U);
+				else
+					ca->backfire_streak = 0;
+				if (probe_base_bw > est_bw) {
+					u32 r64 = efec_bw_pack(probe_base_bw);
+
+					ca->btl_bw64 = r64;
+					ca->btl_bw_prev64 = r64;
+				}
+				if (tp->delivered < 256U && ca->guard_steps < 2U) {
 					ca->guarded = 0;
+					ca->guard_steps = 0;
 					ca->mode = EFEC_STARTUP;
 					ca->state_ts_ms = now_ms16;
 					ca->probe_base_loss_pm = ca->loss_pm;
 					break;
 				}
-			} else if (ca->loss_pm < 80U && ca->backfire_streak < 2U) {
+			} else if ((ca->loss_pm < 80U ||
+				    (ca->loss_pm < 150U && loss_dropped)) &&
+				   ca->backfire_streak < 2U) {
 				ca->backfire_streak = 2U;
 			}
 			ca->guarded = 0;
+			ca->guard_steps = 0;
 			ca->mode = EFEC_CRUISE;
 			ca->state_ts_ms = now_ms16;
 			ca->probe_base_loss_pm = ca->loss_pm;
@@ -1613,7 +1659,10 @@ static void efec_compute_pacing_and_cwnd(struct sock *sk,
 	cwnd_bytes = mul_u64_u32_div(wire_bw, rtt_us, USEC_PER_SEC);
 	cwnd = mul_u64_u32_div(cwnd_bytes, cwnd_gain, mss * 10U);
 
-	min_cwnd = (eff_loss_pm >= 100U) ? 10U : 4U;
+	min_cwnd = (ca->mode != EFEC_DRAIN &&
+		    (ca->loss_pm >= 100U ||
+		     (ca->mode == EFEC_GUARD && ca->probe_base_loss_pm >= 100U))) ?
+		   10U : 4U;
 	max_cwnd = min_t(u32, tp->snd_cwnd_clamp, INT_MAX);
 	target_cwnd = (u32)clamp_t(u64, cwnd, min_cwnd, max_cwnd);
 
@@ -1674,8 +1723,21 @@ static void efec_main(struct sock *sk, const struct rate_sample *rs)
 		rtx_delta = min_t(u32, rtx_delta, 4096U);
 	}
 
-	if (rs->acked_sacked || rtx_delta || dsack_delta)
-		efec_account_pkts(ca, sec, rs->acked_sacked, rtx_delta, 0, dsack_delta);
+	/* Inside EFEC_GUARD on non-reordering paths, count newly detected
+	 * losses (rs->losses) rather than delta(total_retrans): when draining
+	 * a large pre-guard policer burst backlog below capacity, every packet
+	 * sent is an old retransmission that succeeds with 0% new drop, which
+	 * would otherwise make total_retrans/(acked+total_retrans) read ~50%.
+	 */
+	{
+		u32 acct_loss = (ca->mode == EFEC_GUARD && tp->reord_seen <= 8U) ?
+				((rs->losses > 0) ? (u32)rs->losses : 0U) :
+				rtx_delta;
+
+		if (rs->acked_sacked || acct_loss || dsack_delta)
+			efec_account_pkts(ca, sec, rs->acked_sacked, acct_loss,
+					  0, dsack_delta);
+	}
 
 	if (tp->is_sack_reneg)
 		return;
@@ -2002,6 +2064,9 @@ static unsigned int efec_nf_out(void *priv, struct sk_buff *skb,
 	seq = ntohl(th->seq);
 	is_retrans = before(seq, tp->snd_nxt);
 	loss_pm = max(ca->loss_pm, efec_effective_loss_pm(ca, tp));
+	if (is_retrans && ca->mode == EFEC_GUARD &&
+	    inet_csk(sk)->icsk_ca_state == TCP_CA_Loss && tp->packets_out <= 2U)
+		loss_pm = max(loss_pm, ca->probe_base_loss_pm);
 	/* On a cold flow with zero reordering, protect the very first actual
 	 * retransmission even before the next ACK accounts delta(total_retrans).
 	 */
