@@ -498,7 +498,10 @@ struct efec {
 	u16 last_dsack_dups;       /* low 16 bits of tp->dsack_dups */
 	u16 last_total_retrans;    /* low 16 bits of tp->total_retrans */
 	u16 last_delivered_ce;     /* low 16 bits of tp->delivered_ce (<6.1 fallback) */
-	u16 last_snd_wnd_kb;       /* tp->snd_wnd >> 10 for active rwnd growth check */
+	union {
+		u16 last_snd_wnd_kb; /* tp->snd_wnd >> 10 for STARTUP rwnd growth */
+		u16 guard_last_lost; /* low 16 bits of tp->lost inside EFEC_GUARD */
+	};
 	u16 loss_pm;               /* smoothed pre-FEC wire loss (permille) */
 	u16 probe_base_loss_pm;    /* loss_pm snapshot before PROBE */
 	u16 hint_loss_pm;          /* initial decaying prefix prior */
@@ -1044,8 +1047,8 @@ static bool efec_rtt_is_inflated(const struct efec *ca,
 	return srtt > mrtt + margin;
 }
 
-static void efec_enter_guard(struct efec *ca, u64 safe_bw,
-			     u16 base_loss_pm, u64 pre_bw,
+static void efec_enter_guard(struct efec *ca, const struct tcp_sock *tp,
+			     u64 safe_bw, u16 base_loss_pm, u64 pre_bw,
 			     u16 pre_loss_pm, u8 step, u16 now_ms16)
 {
 	u64 clamped = max_t(u64, safe_bw, EFEC_MIN_PACING_RATE);
@@ -1061,6 +1064,7 @@ static void efec_enter_guard(struct efec *ca, u64 safe_bw,
 	ca->btl_bw_prev64 = clamped64;
 	ca->probe_base_bw64 = efec_bw_pack(max(pre_bw, clamped));
 	ca->probe_base_loss_pm = pre_loss_pm;
+	ca->guard_last_lost = (u16)READ_ONCE(tp->lost);
 	ca->bw_epoch_ms = now_ms16;
 	/* Flush policer-overshoot loss slots so GUARD measures clean wire loss
 	 * at the guarded safe_bw rate rather than re-triggering R = C/(1-p).
@@ -1163,7 +1167,7 @@ static void efec_advance_state_machine(struct sock *sk,
 
 			ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
 			atomic64_inc(&stat_backfires);
-			efec_enter_guard(ca, safe, 0U, safe, ca->loss_pm,
+			efec_enter_guard(ca, tp, safe, 0U, safe, ca->loss_pm,
 					 0U, now_ms16);
 			ca->startup_full_cnt = 0;
 			break;
@@ -1198,7 +1202,7 @@ static void efec_advance_state_machine(struct sock *sk,
 						   min(est_bw, cur_bw_sample) : est_bw;
 
 					atomic64_inc(&stat_backfires);
-					efec_enter_guard(ca, safe, 0U, safe,
+					efec_enter_guard(ca, tp, safe, 0U, safe,
 							 ca->loss_pm, 0U,
 							 now_ms16);
 					ca->startup_full_cnt = 0;
@@ -1292,7 +1296,7 @@ static void efec_advance_state_machine(struct sock *sk,
 		if (round_done && !rs->is_app_limited && !ca->policer_verified &&
 		    ca->loss_pm >= 300U && tp->delivered >= 64 && cur_bw_sample > 0 &&
 		    (tp->reord_seen <= 8U || ca->loss_pm >= 450U)) {
-			efec_enter_guard(ca, min(est_bw, cur_bw_sample), 0U,
+			efec_enter_guard(ca, tp, min(est_bw, cur_bw_sample), 0U,
 					 est_bw, ca->loss_pm, 0U, now_ms16);
 			break;
 		}
@@ -1321,7 +1325,7 @@ static void efec_advance_state_machine(struct sock *sk,
 				if (ca->backfire_streak >= 2) {
 					ca->policer_verified = 0;
 					atomic64_inc(&stat_backfires);
-					efec_enter_guard(ca, cur_bw_sample, 0U,
+					efec_enter_guard(ca, tp, cur_bw_sample, 0U,
 							 cur_bw_sample, ca->loss_pm,
 							 0U, now_ms16);
 					break;
@@ -1416,8 +1420,8 @@ static void efec_advance_state_machine(struct sock *sk,
 			ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
 			ca->policer_verified = 0;
 			atomic64_inc(&stat_backfires);
-			efec_enter_guard(ca, safe_bw, 0U, safe_bw, ca->loss_pm,
-					 0U, now_ms16);
+			efec_enter_guard(ca, tp, safe_bw, 0U, safe_bw,
+					 ca->loss_pm, 0U, now_ms16);
 			break;
 		}
 
@@ -1482,8 +1486,8 @@ static void efec_advance_state_machine(struct sock *sk,
 			ca->backfire_streak = min_t(u8, ca->backfire_streak + 1, 7);
 			ca->policer_verified = 0;
 			atomic64_inc(&stat_backfires);
-			efec_enter_guard(ca, safe_bw, 0U, safe_bw, ca->loss_pm,
-					 0U, now_ms16);
+			efec_enter_guard(ca, tp, safe_bw, 0U, safe_bw,
+					 ca->loss_pm, 0U, now_ms16);
 			break;
 		}
 
@@ -1536,6 +1540,7 @@ static void efec_advance_state_machine(struct sock *sk,
 			if (ca->probe_rounds == 3U) {
 				memset(ca->slots, 0, sizeof(ca->slots));
 				ca->loss_pm = (u16)ca->guard_base_loss_pct * 10U;
+				ca->guard_last_lost = (u16)READ_ONCE(tp->lost);
 			}
 		}
 
@@ -1563,7 +1568,8 @@ static void efec_advance_state_machine(struct sock *sk,
 						div_u64(est_bw * 75ULL, 100ULL)) :
 					    div_u64(est_bw * 75ULL, 100ULL);
 
-				efec_enter_guard(ca, lower, 0U, est_bw, ca->loss_pm,
+				efec_enter_guard(ca, tp, lower, 0U, est_bw,
+						 ca->loss_pm,
 						 ca->guard_steps + 1U, now_ms16);
 				break;
 			}
@@ -1599,6 +1605,8 @@ static void efec_advance_state_machine(struct sock *sk,
 				if (tp->delivered < 256U && ca->guard_steps < 2U) {
 					ca->guarded = 0;
 					ca->guard_steps = 0;
+					ca->last_snd_wnd_kb = (u16)min_t(u32, tp->snd_wnd >> 10,
+									 U16_MAX);
 					ca->mode = EFEC_STARTUP;
 					ca->state_ts_ms = now_ms16;
 					ca->probe_base_loss_pm = ca->loss_pm;
@@ -1786,16 +1794,23 @@ static void efec_main(struct sock *sk, const struct rate_sample *rs)
 		rtx_delta = min_t(u32, rtx_delta, 4096U);
 	}
 
-	/* Inside EFEC_GUARD on non-reordering paths, count newly detected
-	 * losses (rs->losses) rather than delta(total_retrans): when draining
-	 * a large pre-guard policer burst backlog below capacity, every packet
-	 * sent is an old retransmission that succeeds with 0% new drop, which
-	 * would otherwise make total_retrans/(acked+total_retrans) read ~50%.
+	/* Inside EFEC_GUARD on non-reordering paths, count delta(tp->lost)
+	 * rather than delta(total_retrans) or rs->losses:
+	 * - Unlike total_retrans, tp->lost excludes pre-guard retransmit
+	 *   backlogs drained below capacity with 0% new drops.
+	 * - Unlike rs->losses (which only counts in-ACK SACK detections),
+	 *   tp->lost captures SACK, RACK-timer, AND RTO losses cleanly.
 	 */
 	{
-		u32 acct_loss = (ca->mode == EFEC_GUARD && tp->reord_seen <= 8U) ?
-				((rs->losses > 0) ? (u32)rs->losses : 0U) :
-				rtx_delta;
+		u32 acct_loss = rtx_delta;
+
+		if (ca->mode == EFEC_GUARD && tp->reord_seen <= 8U) {
+			u32 lost_now = READ_ONCE(tp->lost);
+			u32 lost_delta = (u16)(lost_now - ca->guard_last_lost);
+
+			ca->guard_last_lost = (u16)lost_now;
+			acct_loss = min_t(u32, lost_delta, 4096U);
+		}
 
 		if (rs->acked_sacked || acct_loss || dsack_delta)
 			efec_account_pkts(ca, sec, rs->acked_sacked, acct_loss,
