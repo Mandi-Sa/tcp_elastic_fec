@@ -31,7 +31,7 @@
  *  5. 16-Stripe Lock Decaying Prefix Prior Cache (IPv4 /24, IPv6 /48).
  *
  * Kernel compatibility: Linux 4.19 LTS through 7.0+ (both mainline and
- * BBRv3-patched trees such as XanMod/CachyOS). Exact 100-byte private state
+ * BBRv3-patched trees such as XanMod/CachyOS). Exact 104-byte private state
  * fits natively inside ICSK_CA_PRIV_SIZE (104 bytes on mainline Linux).
  */
 
@@ -2034,7 +2034,7 @@ static int __init efec_register(void)
 		return ret;
 	}
 
-	pr_info("tcp_elastic_fec: v1.0.1 loaded (priv=%zu/%zu, dup=%d, hint=%d, nf=%d)\n",
+	pr_info("tcp_elastic_fec: v1.0.2 loaded (priv=%zu/%zu, dup=%d, hint=%d, nf=%d)\n",
 		sizeof(struct efec), (size_t)ICSK_CA_PRIV_SIZE,
 		dup_enable, hint_enable, IS_ENABLED(CONFIG_NETFILTER));
 	return 0;
@@ -2047,7 +2047,7 @@ static void __exit efec_unregister(void)
 	synchronize_net();
 #endif
 	tcp_unregister_congestion_control(&tcp_elastic_fec_ops);
-	pr_info("tcp_elastic_fec: v1.0.1 unloaded cleanly\n");
+	pr_info("tcp_elastic_fec: v1.0.2 unloaded cleanly\n");
 }
 
 module_init(efec_register);
@@ -2056,4 +2056,4 @@ module_exit(efec_unregister);
 MODULE_AUTHOR("Frostwork");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Model-driven elastic TCP congestion control with per-connection Repetition-FEC");
-MODULE_VERSION("1.0.1");
+MODULE_VERSION("1.0.2");

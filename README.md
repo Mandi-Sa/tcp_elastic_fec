@@ -98,10 +98,10 @@ sudo sysctl -w net.ipv4.tcp_congestion_control=elastic_fec
 sudo make install
 
 # 或注册至 DKMS（随系统内核升级自动重编）
-sudo cp -r . /usr/src/tcp_elastic_fec-1.0.1
-sudo dkms add -m tcp_elastic_fec -v 1.0.1
-sudo dkms build -m tcp_elastic_fec -v 1.0.1
-sudo dkms install -m tcp_elastic_fec -v 1.0.1
+sudo cp -r . /usr/src/tcp_elastic_fec-1.0.2
+sudo dkms add -m tcp_elastic_fec -v 1.0.2
+sudo dkms build -m tcp_elastic_fec -v 1.0.2
+sudo dkms install -m tcp_elastic_fec -v 1.0.2
 ```
 
 > 若系统开启了 Secure Boot / 模块签名强制校验（`CONFIG_MODULE_SIG_FORCE=y`），请在 `insmod` 前使用对应 MOK 或内核签名私钥对 `tcp_elastic_fec.ko` 签名。
